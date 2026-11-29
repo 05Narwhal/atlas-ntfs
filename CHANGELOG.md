@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Read side: `volinfo` ($VOLUME_INFORMATION version and flags, `Ntfs::volume_state`), `node::Ctx::attributes` (every attribute of a file with its stream or value).
+- `write::logfile` (is the $LogFile clean?) and `write::volume::preflight` / `Ntfs::check_writable` (the read-only checks that come before any write). Nothing writes yet.
+
 ## 26.0.2-a
 
 Crate metadata: the documentation link now points to https://disk-atlas.julianloy.com/docs and the homepage field is removed. No code changes.

@@ -16,14 +16,20 @@ pub const ATTRIBUTE_LIST: u32 = 0x20;
 pub const FILE_NAME: u32 = 0x30;
 /// `$VOLUME_NAME`.
 pub const VOLUME_NAME: u32 = 0x60;
+/// `$VOLUME_INFORMATION`.
+pub const VOLUME_INFORMATION: u32 = 0x70;
 /// `$DATA`.
 pub const DATA: u32 = 0x80;
 /// `$INDEX_ROOT`.
 pub const INDEX_ROOT: u32 = 0x90;
 /// `$INDEX_ALLOCATION`.
 pub const INDEX_ALLOCATION: u32 = 0xA0;
+/// `$BITMAP`.
+pub const BITMAP: u32 = 0xB0;
 /// `$REPARSE_POINT`.
 pub const REPARSE_POINT: u32 = 0xC0;
+/// `$LOGGED_UTILITY_STREAM` (EFS keeps its data here).
+pub const LOGGED_UTILITY_STREAM: u32 = 0x100;
 /// The end-of-attributes marker.
 pub const END: u32 = 0xFFFF_FFFF;
 

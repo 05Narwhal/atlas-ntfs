@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The checks that come before any write: is this volume one Disk Atlas will
+//! write?
+//!
+//! [`preflight`] reads the volume and refuses, with a [`Error::ReadOnly`]
+//! whose reason the app shows as it is, when Windows left the volume in a
+//! state only Windows should repair or resume (dirty flag, unclean log,
+//! hibernation or Fast Startup), when its own structures disagree (the MFT
+//! and its mirror, the boot sector and its backup, the bitmaps), or when its
+//! layout is one the writer does not handle. It reads only. The writable
+//! mount (N3) calls it before the first write.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use super::super::index::{self, Tree, Walker};
+use super::super::node::{RawAttr, RawBody};
+use super::super::record::{self, IN_USE};
+use super::super::runs::Resident;
+use super::super::volinfo::{self, VolumeState};
+use super::super::{Ntfs, ROOT_RECORD, attr, boot, count_set, le};
+use super::logfile::{self, LogState};
+use atlas_fs_core::error::{Error, Location, Result};
+use atlas_fs_core::fs::NodeId;
+use atlas_fs_core::io::block::BlockSource;
+
+/// `$MFTMirr`, `$LogFile`, `$Secure` and `$Extend`.
+const MIRROR_RECORD: u64 = 1;
+const LOG_RECORD: u64 = 2;
+const SECURE_RECORD: u64 = 9;
+const EXTEND_RECORD: u64 = 11;
+
+/// The system files whose clusters the bitmap check looks at: `$MFT`,
+/// `$MFTMirr`, `$LogFile`, `$Volume`, `$AttrDef`, `$Bitmap`, `$Boot`,
+/// `$Secure` (with its `$SDS`), `$UpCase` and `$Extend`. `$BadClus` is left
+/// out: its stream is one sparse run. The children of `$Extend` are added
+/// from its index.
+const METADATA_RECORDS: [u64; 10] = [0, 1, 2, 3, 4, 6, 7, 9, 10, 11];
+/// Most children of `$Extend` the check follows (Windows has four).
+const MAX_EXTEND_CHILDREN: usize = 64;
+/// Most runs the bitmap check looks at.
+const MAX_RUNS_CHECKED: usize = 1 << 20;
+/// Most bytes of `$MFT:$BITMAP` read.
+const MAX_MFT_BITMAP: u64 = 16 << 20;
+/// Most MFT records the "marked free but in use" check reads.
+const MAX_RECORD_PROBES: u64 = 1 << 16;
+/// Most records of `$MFTMirr` compared.
+const MAX_MIRROR_RECORDS: u64 = 16;
+
+const DIRTY: &str = "Windows marked this volume as needing a check: run chkdsk on Windows first";
+const NOT_SHUT_DOWN: &str =
+    "Windows did not shut this volume down cleanly. Open it on Windows and shut down fully";
+const HIBERNATED: &str = "Windows is hibernated or used Fast Startup on this volume. Start Windows, then shut down fully (Shift + Shut down)";
+const MIRROR: &str = "The MFT and its mirror disagree: run chkdsk on Windows";
+const BOOT_BACKUP: &str = "The boot sector and its backup disagree: run chkdsk on Windows";
+const UPCASE: &str = "This volume's case table is damaged";
+const FREE_MAP: &str = "The free-space map is damaged: run chkdsk";
+const SHORT: &str = "The image is shorter than the volume";
+const LAYOUT: &str = "Unusual volume layout: read-only";
+const MISSING: &str = "This volume is missing system files: run chkdsk";
+const DAMAGED: &str = "A system file is damaged: run chkdsk";
+
+fn refuse(reason: impl Into<Cow<'static, str>>) -> Error {
+    Error::ReadOnly {
+        reason: reason.into(),
+    }
+}
+
+/// Turns the errors that mean "the volume is damaged" into a refusal and
+/// leaves the others (a failed read) as they are.
+fn damaged<T>(r: Result<T>, reason: &'static str) -> Result<T> {
+    r.map_err(|e| match e {
+        Error::Corrupt(_) | Error::NotFound { .. } | Error::OutOfBounds { .. } => refuse(reason),
+        other => other,
+    })
+}
+
+/// Everything the writer needs to be true of a volume before it writes.
+/// Returns `Err(Error::ReadOnly { reason })` for the first thing that is not,
+/// and another error only when a read fails.
+pub fn preflight(fs: &Ntfs) -> Result<()> {
+    layout(fs)?;
+    version_and_flags(fs)?;
+    system_files_present(fs)?;
+    if !upcase_is_usable(fs) {
+        return Err(refuse(UPCASE));
+    }
+    log_is_clean(fs)?;
+    if hibernated(fs)? {
+        return Err(refuse(HIBERNATED));
+    }
+    mirror_matches(fs)?;
+    backup_boot_sector_matches(fs)?;
+    bitmap_covers_system_files(fs)?;
+    mft_bitmap_covers_used_records(fs)?;
+    Ok(())
+}
+
+impl Ntfs {
+    /// Checks that this volume is one the writer will write; see
+    /// [`preflight`]. Reads only.
+    pub fn check_writable(&self) -> Result<()> {
+        preflight(self)
+    }
+}
+
+/// Record and index block sizes the writer handles, and a target that
+/// holds the whole volume and its backup boot sector.
+fn layout(fs: &Ntfs) -> Result<()> {
+    let g = &fs.geo;
+    if !matches!(g.record_size, 1024 | 4096) || g.index_block_size != 4096 {
+        return Err(refuse(LAYOUT));
+    }
+    // The backup boot sector is the sector after the volume's last sector.
+    let need = g.volume_bytes.checked_add(u64::from(g.bytes_per_sector));
+    if need.is_none_or(|n| fs.source.len() < n) {
+        return Err(refuse(SHORT));
+    }
+    Ok(())
+}
+
+/// The volume has its own 65,536-unit `$UpCase`, and it folds the ASCII
+/// letters as every Windows table does (a table of zeros has the right size
+/// and would order every name the same).
+fn upcase_is_usable(fs: &Ntfs) -> bool {
+    fs.upcase.is_volume_table()
+        && (0u16..0x80).all(|u| {
+            let want = if (0x61..=0x7A).contains(&u) {
+                u.saturating_sub(0x20)
+            } else {
+                u
+            };
+            fs.upcase.fold(u) == want
+        })
+}
+
+fn version_and_flags(fs: &Ntfs) -> Result<()> {
+    let state: VolumeState = damaged(fs.volume_state(), MISSING)?;
+    if (state.major, state.minor) != (3, 1) {
+        return Err(refuse(format!(
+            "This NTFS version ({}.{}) is read-only in Disk Atlas",
+            state.major, state.minor
+        )));
+    }
+    let specific: [(u16, &'static str); 5] = [
+        (volinfo::FLAG_DIRTY, DIRTY),
+        (
+            volinfo::FLAG_RESIZE_LOG_FILE,
+            "Windows has a pending resize of this volume's log file: run chkdsk on Windows first",
+        ),
+        (
+            volinfo::FLAG_UPGRADE_ON_MOUNT,
+            "Windows has a pending upgrade of this volume: mount it on Windows first",
+        ),
+        (
+            volinfo::FLAG_DELETE_USN_UNDERWAY,
+            "Windows is deleting this volume's change journal: run chkdsk on Windows first",
+        ),
+        (
+            volinfo::FLAG_CHKDSK_UNDERWAY,
+            "chkdsk was running on this volume and did not finish: run chkdsk on Windows again",
+        ),
+    ];
+    for (flag, reason) in specific {
+        if state.has(flag) {
+            return Err(refuse(reason));
+        }
+    }
+    Ok(())
+}
+
+/// True when record `n` exists and is in use.
+fn in_use(fs: &Ntfs, n: u64) -> bool {
+    fs.ctx().record(n).is_ok_and(|(_, h)| h.flags & IN_USE != 0)
+}
+
+/// The names and record numbers in `$Extend`'s index.
+fn extend_children(fs: &Ntfs) -> Result<Vec<(String, u64)>> {
+    let tree = fs.tree_of(NodeId(EXTEND_RECORD))?;
+    let mut walker = Walker::new(tree);
+    let mut out = Vec::new();
+    while let Some(found) = walker.next_entry()? {
+        if out.len() >= MAX_EXTEND_CHILDREN {
+            break;
+        }
+        out.push((walker.name.clone(), found.file_ref & record::REF_MASK));
+    }
+    Ok(out)
+}
+
+fn system_files_present(fs: &Ntfs) -> Result<()> {
+    if !in_use(fs, SECURE_RECORD) || !in_use(fs, EXTEND_RECORD) {
+        return Err(refuse(MISSING));
+    }
+    let children = damaged(extend_children(fs), MISSING)?;
+    let reparse = children
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("$Reparse"));
+    match reparse {
+        Some((_, n)) if in_use(fs, *n) => Ok(()),
+        _ => Err(refuse(MISSING)),
+    }
+}
+
+fn log_is_clean(fs: &Ntfs) -> Result<()> {
+    let node = damaged(fs.ctx().load(LOG_RECORD), NOT_SHUT_DOWN)?;
+    let Some(data) = node.data else {
+        return Err(refuse(NOT_SHUT_DOWN));
+    };
+    match logfile::check(&*data.source())? {
+        LogState::Reset | LogState::Clean => Ok(()),
+        LogState::NotClean(_) => Err(refuse(NOT_SHUT_DOWN)),
+    }
+}
+
+/// True when the root has a `hiberfil.sys` whose first bytes say `hibr`
+/// (any case): Windows hibernated, or Fast Startup saved the kernel there.
+fn hibernated(fs: &Ntfs) -> Result<bool> {
+    let tree: Tree = damaged(fs.tree_of(NodeId(ROOT_RECORD)), MISSING)?;
+    let want: Vec<u16> = "hiberfil.sys".encode_utf16().collect();
+    let found = if tree.is_file_name_collation() {
+        index::lookup(&tree, &fs.upcase, &want)?
+    } else {
+        index::lookup_scan(&tree, &fs.upcase, &want)?
+    };
+    let Some(number) = found else {
+        return Ok(false);
+    };
+    let node = damaged(fs.ctx().load(number), DAMAGED)?;
+    let Some(data) = node.data else {
+        return Ok(false);
+    };
+    if data.len() < 4 {
+        return Ok(false);
+    }
+    let mut head = [0u8; 4];
+    data.source().read_at(0, &mut head)?;
+    Ok(head.eq_ignore_ascii_case(b"hibr"))
+}
+
+/// Record `n` of `$MFT` read raw (its fixups not applied).
+fn raw_mft_record(fs: &Ntfs, n: u64) -> Result<Vec<u8>> {
+    let size = u64::from(fs.geo.record_size);
+    let at = n.checked_mul(size).ok_or(Error::NotFound { node: n })?;
+    let mut buf = vec![0u8; le::to_usize(size, "NTFS $MFT", "record size")?];
+    fs.mft.read_at(at, &mut buf)?;
+    Ok(buf)
+}
+
+fn mirror_matches(fs: &Ntfs) -> Result<()> {
+    let node = damaged(fs.ctx().load(MIRROR_RECORD), MIRROR)?;
+    let Some(mirror) = node.data else {
+        return Err(refuse(MIRROR));
+    };
+    let size = u64::from(fs.geo.record_size);
+    let count = mirror
+        .len()
+        .checked_div(size)
+        .unwrap_or(0)
+        .min(MAX_MIRROR_RECORDS);
+    if count == 0 {
+        return Err(refuse(MIRROR));
+    }
+    let source = mirror.source();
+    for n in 0..count {
+        let mut copy = vec![0u8; le::to_usize(size, "NTFS $MFTMirr", "record size")?];
+        source.read_at(n.saturating_mul(size), &mut copy)?;
+        let mut original = damaged(raw_mft_record(fs, n), MIRROR)?;
+        let loc = Location::Object(n);
+        for buf in [&mut original, &mut copy] {
+            damaged(record::apply_fixups(buf, 0, "NTFS $MFTMirr", loc), MIRROR)?;
+        }
+        if original != copy {
+            return Err(refuse(MIRROR));
+        }
+    }
+    Ok(())
+}
+
+fn backup_boot_sector_matches(fs: &Ntfs) -> Result<()> {
+    let mut sector = [0u8; boot::BOOT_LEN];
+    fs.source.read_at(fs.geo.volume_bytes, &mut sector)?;
+    match boot::parse(&sector) {
+        Ok(backup) if backup == fs.geo => Ok(()),
+        _ => Err(refuse(BOOT_BACKUP)),
+    }
+}
+
+fn source_of(body: &RawBody) -> Arc<dyn BlockSource> {
+    match body {
+        RawBody::Resident(v) => Arc::new(Resident(v.clone())),
+        RawBody::NonResident(f) => f.clone(),
+    }
+}
+
+/// `$Bitmap` marks every cluster that a system file uses as in use.
+fn bitmap_covers_system_files(fs: &Ntfs) -> Result<()> {
+    let bitmap = damaged(fs.bitmap(), FREE_MAP)?;
+    let mut records: Vec<u64> = METADATA_RECORDS.to_vec();
+    records.extend(
+        damaged(extend_children(fs), MISSING)?
+            .into_iter()
+            .map(|(_, n)| n),
+    );
+    records.sort_unstable();
+    records.dedup();
+    let mut piece = Vec::new();
+    let mut checked = 0usize;
+    for n in records {
+        // Every one of these records is in use on every volume: one that
+        // cannot be read is damage.
+        let attrs: Vec<RawAttr> = damaged(fs.ctx().attributes(n), DAMAGED)?;
+        for a in &attrs {
+            let RawBody::NonResident(file) = &a.body else {
+                continue;
+            };
+            for run in file.runs().runs() {
+                let Some(lcn) = run.lcn else { continue };
+                checked = checked.saturating_add(1);
+                if checked > MAX_RUNS_CHECKED {
+                    return Ok(());
+                }
+                let end = lcn.saturating_add(run.len);
+                let used = damaged(count_set(&*bitmap, lcn, end, &mut piece), FREE_MAP)?;
+                if used != end.saturating_sub(lcn) {
+                    return Err(refuse(FREE_MAP));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `$MFT:$BITMAP` marks every record that is in use as in use. Looks at the
+/// records the bitmap calls free: at most [`MAX_RECORD_PROBES`] of them.
+fn mft_bitmap_covers_used_records(fs: &Ntfs) -> Result<()> {
+    let attrs = damaged(fs.ctx().attributes(0), DAMAGED)?;
+    let Some(found) = attrs
+        .iter()
+        .find(|a| a.ty == attr::BITMAP && a.name.is_empty())
+    else {
+        return Err(refuse(FREE_MAP));
+    };
+    let source = source_of(&found.body);
+    let bytes = source.len().min(MAX_MFT_BITMAP);
+    let mut bits = vec![0u8; le::to_usize(bytes, "NTFS $MFT:$BITMAP", "length")?];
+    source.read_at(0, &mut bits)?;
+    let size = u64::from(fs.geo.record_size);
+    let records = fs.mft.len().checked_div(size).unwrap_or(0);
+    let mut probes = 0u64;
+    let mut head = [0u8; 0x18];
+    for n in 0..records {
+        let byte = usize::try_from(n / 8)
+            .ok()
+            .and_then(|i| bits.get(i))
+            .copied()
+            .unwrap_or(0);
+        if byte & (1u8 << (n % 8)) != 0 {
+            continue;
+        }
+        probes = probes.saturating_add(1);
+        if probes > MAX_RECORD_PROBES {
+            break;
+        }
+        let at = n.saturating_mul(size);
+        fs.mft.read_at(at, &mut head)?;
+        // `FILE` and the in-use flag (offset 0x16); both sit in the first
+        // stride, which the fixups never touch.
+        let used = head.starts_with(b"FILE") && le::u16_at(&head, 0x16)? & IN_USE != 0;
+        if used {
+            return Err(refuse(FREE_MAP));
+        }
+    }
+    Ok(())
+}

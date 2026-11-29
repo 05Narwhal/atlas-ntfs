@@ -158,6 +158,81 @@ enum ListSrc {
     Piece(Piece),
 }
 
+/// Most attributes [`Ctx::attributes`] returns for one file.
+pub const MAX_RAW_ATTRS: usize = 4096;
+
+/// What [`Ctx::attributes`] hands back for one attribute.
+pub enum RawBody {
+    /// The value, inside the record.
+    Resident(Vec<u8>),
+    /// The stream, in clusters.
+    NonResident(Arc<FileData>),
+}
+
+/// One attribute of a file, as a metadata check sees it.
+pub struct RawAttr {
+    /// The type code.
+    pub ty: u32,
+    /// The name as UTF-16LE bytes; empty when unnamed.
+    pub name: Vec<u8>,
+    /// The attribute flags (compressed, encrypted, sparse).
+    pub flags: u16,
+    /// The content.
+    pub body: RawBody,
+}
+
+/// One attribute (or one extent of it) found while scanning records.
+struct Found {
+    ty: u32,
+    name: Vec<u8>,
+    flags: u16,
+    body: FoundBody,
+}
+
+enum FoundBody {
+    Resident(Vec<u8>),
+    Piece(Piece),
+}
+
+/// Adds every attribute of one record to `found`; the attribute list of a
+/// base record goes to `list` (and into `found` too, as a plain attribute).
+fn scan_raw(
+    buf: &[u8],
+    hdr: &Header,
+    number: u64,
+    found: &mut Vec<Found>,
+    list: &mut Option<ListSrc>,
+) -> Result<()> {
+    for item in Attrs::new(buf, hdr.first_attr, hdr.used, number) {
+        let a: Attr<'_> = item?;
+        if found.len() >= MAX_RAW_ATTRS {
+            return Err(limit(
+                STRUCTURE,
+                Location::Object(number),
+                "attributes",
+                MAX_RAW_ATTRS as u64,
+            ));
+        }
+        let body = match a.body {
+            Body::Resident(v) => FoundBody::Resident(v.to_vec()),
+            Body::NonResident(n) => FoundBody::Piece(Piece::new(&n, a.flags)),
+        };
+        if a.ty == attr::ATTRIBUTE_LIST && list.is_none() {
+            *list = Some(match &body {
+                FoundBody::Resident(v) => ListSrc::Resident(v.clone()),
+                FoundBody::Piece(p) => ListSrc::Piece(p.clone()),
+            });
+        }
+        found.push(Found {
+            ty: a.ty,
+            name: a.name.to_vec(),
+            flags: a.flags,
+            body,
+        });
+    }
+    Ok(())
+}
+
 /// Attributes collected from a record and its extensions.
 #[derive(Default)]
 struct Collected {
@@ -329,7 +404,7 @@ impl Ctx<'_> {
     }
 
     /// The extension records `list` names for attributes this reader uses.
-    fn extension_records(list: &[u8], number: u64) -> Result<BTreeSet<u64>> {
+    fn extension_records(list: &[u8], number: u64, every_type: bool) -> Result<BTreeSet<u64>> {
         let loc = Location::Object(number);
         let mut out = BTreeSet::new();
         let mut pos = 0usize;
@@ -349,15 +424,16 @@ impl Ctx<'_> {
             if len < 0x1A || pos.saturating_add(len) > list.len() {
                 return Err(other(LIST, loc, "entry length is outside the list"));
             }
-            let wanted = matches!(
-                ty,
-                attr::STANDARD_INFORMATION
-                    | attr::VOLUME_NAME
-                    | attr::REPARSE_POINT
-                    | attr::DATA
-                    | attr::INDEX_ROOT
-                    | attr::INDEX_ALLOCATION
-            );
+            let wanted = every_type
+                || matches!(
+                    ty,
+                    attr::STANDARD_INFORMATION
+                        | attr::VOLUME_NAME
+                        | attr::REPARSE_POINT
+                        | attr::DATA
+                        | attr::INDEX_ROOT
+                        | attr::INDEX_ALLOCATION
+                );
             let rec = u64_at(list, pos.saturating_add(0x10))? & REF_MASK;
             if wanted && rec != number {
                 out.insert(rec);
@@ -371,6 +447,72 @@ impl Ctx<'_> {
                 }
             }
             pos = pos.saturating_add(len);
+        }
+        Ok(out)
+    }
+
+    /// Every attribute of file `n`, extension records included, as a
+    /// metadata check needs them: the type, the name and the resident bytes
+    /// or the stream. Attributes of one type and name whose run list is in
+    /// several extension records are joined; one that cannot be joined is an
+    /// error. At most [`MAX_RAW_ATTRS`] attributes are returned.
+    pub fn attributes(&self, n: u64) -> Result<Vec<RawAttr>> {
+        let (buf, hdr) = self.record(n)?;
+        if hdr.flags & IN_USE == 0 || !hdr.is_base() {
+            return Err(Error::NotFound { node: n });
+        }
+        let mut found: Vec<Found> = Vec::new();
+        let mut list = None;
+        scan_raw(&buf, &hdr, n, &mut found, &mut list)?;
+        if let Some(src) = list.take() {
+            let bytes = self.read_list(src, n)?;
+            for rec in Self::extension_records(&bytes, n, true)? {
+                let (b, h) = self.record(rec)?;
+                if h.flags & IN_USE == 0 || h.base & REF_MASK != n {
+                    return Err(other(
+                        STRUCTURE,
+                        Location::Object(n),
+                        "extension record does not belong to this file",
+                    ));
+                }
+                scan_raw(&b, &h, rec, &mut found, &mut list)?;
+            }
+        }
+        // Join the pieces of each (type, name), keeping first-seen order.
+        let mut out: Vec<RawAttr> = Vec::new();
+        let mut done = BTreeSet::new();
+        for (i, f) in found.iter().enumerate() {
+            if !done.insert(i) {
+                continue;
+            }
+            match &f.body {
+                FoundBody::Resident(v) => out.push(RawAttr {
+                    ty: f.ty,
+                    name: f.name.clone(),
+                    flags: f.flags,
+                    body: RawBody::Resident(v.clone()),
+                }),
+                FoundBody::Piece(first) => {
+                    let mut pieces = vec![first.clone()];
+                    for (j, g) in found.iter().enumerate().skip(i.saturating_add(1)) {
+                        if let FoundBody::Piece(p) = &g.body
+                            && g.ty == f.ty
+                            && g.name == f.name
+                            && done.insert(j)
+                        {
+                            pieces.push(p.clone());
+                        }
+                    }
+                    if let Some((fd, flags, _)) = self.assemble(pieces, n, false)? {
+                        out.push(RawAttr {
+                            ty: f.ty,
+                            name: f.name.clone(),
+                            flags,
+                            body: RawBody::NonResident(Arc::new(fd)),
+                        });
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -390,7 +532,7 @@ impl Ctx<'_> {
         c.scan(buf, hdr, n, true)?;
         if let Some(src) = c.list.take() {
             let list = self.read_list(src, n)?;
-            for rec in Self::extension_records(&list, n)? {
+            for rec in Self::extension_records(&list, n, false)? {
                 let (b, h) = self.record(rec)?;
                 if h.flags & IN_USE == 0 || h.base & REF_MASK != n {
                     return Err(other(

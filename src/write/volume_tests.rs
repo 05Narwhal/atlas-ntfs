@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! One test per refusal of [`super::volume::preflight`], and hostile bytes.
+
+use std::sync::Arc;
+
+use super::fixture::{CLUSTER, Fixture, clean_log};
+use super::logfile::tests::page;
+use atlas_fs_core::error::Error;
+use atlas_fs_core::io::block::MemSource;
+
+/// The reason the fixture is refused with, or `None` when it passes.
+fn verdict(f: &Fixture) -> Option<String> {
+    let fs = crate::mount(Arc::new(MemSource::new(f.build()))).expect("mounts");
+    match fs.check_writable() {
+        Ok(()) => None,
+        Err(Error::ReadOnly { reason }) => Some(reason.into_owned()),
+        Err(other) => panic!("not a refusal: {other}"),
+    }
+}
+
+fn refused(f: &Fixture, needle: &str) {
+    let got = verdict(f).unwrap_or_else(|| panic!("accepted, expected a refusal: {needle}"));
+    assert!(
+        got.contains(needle),
+        "refused with {got:?}, expected {needle:?}"
+    );
+}
+
+#[test]
+fn a_good_volume_passes() {
+    assert_eq!(verdict(&Fixture::default()), None);
+    let fs = Fixture::default().mount();
+    let state = fs.volume_state().unwrap();
+    assert_eq!((state.major, state.minor, state.flags), (3, 1, 0));
+}
+
+#[test]
+fn the_reset_log_and_the_other_hiberfil_states_pass() {
+    let f = Fixture {
+        log: vec![0xFF; 16 * CLUSTER],
+        hiberfil: Some([0; 4]),
+        ..Fixture::default()
+    };
+    assert_eq!(verdict(&f), None);
+    // Windows wipes the header on resume, and other tags are not hibernation.
+    let f = Fixture {
+        hiberfil: Some(*b"wake"),
+        ..Fixture::default()
+    };
+    assert_eq!(verdict(&f), None);
+}
+
+#[test]
+fn other_ntfs_versions_are_refused() {
+    for (major, minor) in [(1, 2), (3, 0), (3, 2), (4, 0)] {
+        let f = Fixture {
+            major,
+            minor,
+            ..Fixture::default()
+        };
+        refused(&f, &format!("({major}.{minor}) is read-only"));
+    }
+}
+
+#[test]
+fn each_volume_flag_is_refused() {
+    for flag in [0x0001u16, 0x0002, 0x0004, 0x0010, 0x4000] {
+        let f = Fixture {
+            flags: flag,
+            ..Fixture::default()
+        };
+        assert!(verdict(&f).is_some(), "flag {flag:#x} was accepted");
+    }
+    refused(
+        &Fixture {
+            flags: 0x0001,
+            ..Fixture::default()
+        },
+        "needing a check",
+    );
+    // The harmless flags (mounted on NT4, repair object id, modified by
+    // chkdsk) are not refusals.
+    for flag in [0x0008u16, 0x0020, 0x8000] {
+        let f = Fixture {
+            flags: flag,
+            ..Fixture::default()
+        };
+        assert_eq!(verdict(&f), None, "flag {flag:#x} was refused");
+    }
+}
+
+#[test]
+fn an_unclean_log_is_refused() {
+    // A client still has the log open.
+    let mut log = page(b"RSTR", 2, 0, 0);
+    log.extend_from_slice(&page(b"RSTR", 1, 0, 0));
+    log.resize(16 * CLUSTER, 0xFF);
+    refused(
+        &Fixture {
+            log,
+            ..Fixture::default()
+        },
+        "did not shut this volume down cleanly",
+    );
+    // Damaged: all zero; a log that is reset except for its last byte.
+    refused(
+        &Fixture {
+            log: vec![0; 16 * CLUSTER],
+            ..Fixture::default()
+        },
+        "did not shut this volume down cleanly",
+    );
+    let mut almost = vec![0xFF; 16 * CLUSTER];
+    almost[16 * CLUSTER - 1] = 0;
+    refused(
+        &Fixture {
+            log: almost,
+            ..Fixture::default()
+        },
+        "did not shut this volume down cleanly",
+    );
+}
+
+#[test]
+fn hibernation_and_fast_startup_are_refused_in_any_case() {
+    for tag in [*b"hibr", *b"HIBR", *b"HiBr"] {
+        refused(
+            &Fixture {
+                hiberfil: Some(tag),
+                ..Fixture::default()
+            },
+            "hibernated or used Fast Startup",
+        );
+    }
+}
+
+#[test]
+fn a_mirror_that_differs_is_refused() {
+    refused(
+        &Fixture {
+            mirror_differs: true,
+            ..Fixture::default()
+        },
+        "MFT and its mirror disagree",
+    );
+}
+
+#[test]
+fn a_missing_or_different_backup_boot_sector_is_refused() {
+    refused(
+        &Fixture {
+            backup_blank: true,
+            ..Fixture::default()
+        },
+        "boot sector and its backup",
+    );
+    refused(
+        &Fixture {
+            no_backup: true,
+            ..Fixture::default()
+        },
+        "shorter than the volume",
+    );
+}
+
+#[test]
+fn a_damaged_case_table_is_refused() {
+    refused(
+        &Fixture {
+            upcase_table: false,
+            ..Fixture::default()
+        },
+        "case table is damaged",
+    );
+}
+
+#[test]
+fn a_bitmap_that_frees_a_system_file_cluster_is_refused() {
+    // One cluster of each system file the check covers: $MFT, $MFTMirr,
+    // $LogFile, $Bitmap, $Boot, $UpCase, $Secure:$SDS and $Extend's $R.
+    for lcn in [4usize, 20, 32, 36, 0, 41, 100, 184, 185] {
+        refused(
+            &Fixture {
+                clear_clusters: vec![lcn],
+                ..Fixture::default()
+            },
+            "free-space map is damaged",
+        );
+    }
+}
+
+#[test]
+fn an_mft_bitmap_that_frees_a_record_in_use_is_refused() {
+    for rec in [5usize, 11, 24] {
+        refused(
+            &Fixture {
+                clear_records: vec![rec],
+                ..Fixture::default()
+            },
+            "free-space map is damaged",
+        );
+    }
+    refused(
+        &Fixture {
+            hiberfil: Some([0; 4]),
+            clear_records: vec![25],
+            ..Fixture::default()
+        },
+        "free-space map is damaged",
+    );
+}
+
+#[test]
+fn unusual_layouts_are_refused() {
+    // The geometry says records of 512 or 2048 bytes, or index blocks of
+    // 1024, 2048 or 8192 bytes: the volume mounts for reading but is not
+    // written.
+    for (record, block) in [
+        (512u32, 4096u32),
+        (2048, 4096),
+        (1024, 1024),
+        (1024, 2048),
+        (1024, 8192),
+    ] {
+        let mut fs = Fixture::default().mount();
+        fs.geo.record_size = record;
+        fs.geo.index_block_size = block;
+        match fs.check_writable() {
+            Err(Error::ReadOnly { reason }) => assert!(reason.contains("Unusual volume layout")),
+            other => panic!("({record}, {block}): {other:?}"),
+        }
+    }
+    // The shapes the writer handles pass the layout check.
+    for record in [1024u32, 4096] {
+        let mut fs = Fixture::default().mount();
+        fs.geo.record_size = record;
+        // (The later checks may refuse a record size this volume does not
+        // really have; only the layout refusal is ruled out here.)
+        if let Err(Error::ReadOnly { reason }) = fs.check_writable() {
+            assert!(!reason.contains("Unusual volume layout"));
+        }
+    }
+}
+
+#[test]
+fn a_case_table_of_the_wrong_size_is_refused() {
+    refused(
+        &Fixture {
+            upcase_size: 4096,
+            ..Fixture::default()
+        },
+        "case table is damaged",
+    );
+}
+
+#[test]
+fn missing_system_files_are_refused() {
+    refused(
+        &Fixture {
+            secure: false,
+            ..Fixture::default()
+        },
+        "missing system files",
+    );
+    refused(
+        &Fixture {
+            extend_reparse: false,
+            ..Fixture::default()
+        },
+        "missing system files",
+    );
+}
+
+#[test]
+fn the_fixtures_own_log_is_the_clean_form() {
+    assert_eq!(clean_log().len(), 16 * CLUSTER);
+    assert_eq!(verdict(&Fixture::default()), None);
+}
+
+#[test]
+fn hostile_bytes_in_the_checked_structures_never_panic() {
+    // Flip bytes of the records the checks read, of the boot sector, the log
+    // and the bitmap, one at a time: the preflight answers (a pass, a
+    // refusal or an error), never panics or hangs.
+    let base = Fixture::default().build();
+    let at = |n: usize| 4 * CLUSTER + n * CLUSTER;
+    let mut spots: Vec<usize> = (0..512).collect();
+    for n in 0..12usize {
+        spots.extend((0..0x100).map(|i| at(n) + i));
+    }
+    spots.extend((0..64).map(|i| 40 * CLUSTER + i));
+    spots.extend((0..64).map(|i| 40 * CLUSTER + 4096 + i));
+    spots.extend((0..16).map(|i| 36 * CLUSTER + i));
+    for i in spots {
+        let mut img = base.clone();
+        img[i] ^= 0xA5;
+        if let Ok(fs) = crate::mount(Arc::new(MemSource::new(img))) {
+            let _ = fs.check_writable();
+        }
+    }
+}
+
+#[test]
+fn attributes_joins_the_extents_an_attribute_list_names() {
+    use crate::node::RawBody;
+    use crate::test_volume as tv;
+    use atlas_fs_core::io::block::BlockSource;
+    let fs = crate::mount(Arc::new(MemSource::new(tv::standard().image))).unwrap();
+    let attrs = fs.ctx().attributes(tv::R_FRAG).unwrap();
+    let data = attrs
+        .iter()
+        .find(|a| a.ty == crate::attr::DATA && a.name.is_empty())
+        .expect("frag.bin has data");
+    let RawBody::NonResident(file) = &data.body else {
+        panic!("frag.bin is non-resident");
+    };
+    // Two extents in two records, joined into one stream of 4000 bytes.
+    assert_eq!(file.len(), 4000);
+    assert_eq!(file.runs().runs().len(), 2);
+    // An unused record and a record number past the MFT are refusals, not panics.
+    assert!(fs.ctx().attributes(12).is_err());
+    assert!(fs.ctx().attributes(1 << 40).is_err());
+}
+
+#[test]
+fn volume_information_values_that_are_too_short_are_errors() {
+    use crate::volinfo::VolumeState;
+    for len in 0..12 {
+        assert!(VolumeState::parse(&vec![0u8; len]).is_err(), "{len}");
+    }
+    let mut v = vec![0u8; 16];
+    v[8] = 3;
+    v[9] = 1;
+    v[10] = 0x01;
+    let s = VolumeState::parse(&v).unwrap();
+    assert!(s.has(crate::volinfo::FLAG_DIRTY));
+    assert!(!s.has(crate::volinfo::FLAG_CHKDSK_UNDERWAY));
+}
+
+/// Real images made by `mkntfs` (ntfs-3g 2022.10) with 4 KiB and 1 KiB
+/// clusters: `Y3_N0_IMAGES` is a list of paths separated by `;`.
+/// Run with `--ignored` after making them (`tools/y3` notes in the design's
+/// "Changes during build").
+#[test]
+#[ignore = "needs images made by mkntfs: set Y3_N0_IMAGES"]
+fn mkntfs_images_pass_the_preflight() {
+    use atlas_fs_core::io::file::FileSource;
+    let paths = std::env::var("Y3_N0_IMAGES").expect("Y3_N0_IMAGES");
+    for path in paths.split(';') {
+        let source = Arc::new(FileSource::open(std::path::Path::new(path)).unwrap());
+        let fs = crate::mount(source).unwrap();
+        let state = fs.volume_state().unwrap();
+        assert_eq!((state.major, state.minor, state.flags), (3, 1, 0), "{path}");
+        fs.check_writable()
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}

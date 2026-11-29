@@ -66,24 +66,24 @@ pub fn frag_expected() -> Vec<u8> {
     (0..4000).map(pattern).collect()
 }
 
-fn utf16(s: &str) -> Vec<u8> {
+pub(crate) fn utf16(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
-fn align8(n: usize) -> usize {
+pub(crate) fn align8(n: usize) -> usize {
     n.div_ceil(8) * 8
 }
 
-fn filetime(unix: u64) -> u64 {
+pub(crate) fn filetime(unix: u64) -> u64 {
     unix * 10_000_000 + 116_444_736_000_000_000
 }
 
-fn put(v: &mut [u8], at: usize, bytes: &[u8]) {
+pub(crate) fn put(v: &mut [u8], at: usize, bytes: &[u8]) {
     v[at..at + bytes.len()].copy_from_slice(bytes);
 }
 
 /// A resident attribute.
-fn resident(ty: u32, name: &str, value: &[u8], id: u16) -> Vec<u8> {
+pub(crate) fn resident(ty: u32, name: &str, value: &[u8], id: u16) -> Vec<u8> {
     let name_bytes = utf16(name);
     let value_off = align8(0x18 + name_bytes.len());
     let total = align8(value_off + value.len());
@@ -119,7 +119,7 @@ pub struct NonRes {
     pub flags: u16,
 }
 
-fn nonresident(ty: u32, name: &str, h: NonRes, runs: &[u8], id: u16) -> Vec<u8> {
+pub(crate) fn nonresident(ty: u32, name: &str, h: NonRes, runs: &[u8], id: u16) -> Vec<u8> {
     let name_bytes = utf16(name);
     let runs_off = align8(0x40 + name_bytes.len());
     let total = align8(runs_off + runs.len() + 1);
@@ -188,7 +188,7 @@ pub fn mapping_pairs(runs: &[(u64, Option<i64>)]) -> Vec<u8> {
     out
 }
 
-fn std_info(attrs: u32) -> Vec<u8> {
+pub(crate) fn std_info(attrs: u32) -> Vec<u8> {
     let mut v = vec![0u8; 0x30];
     let t = filetime(UNIX_SECONDS);
     put(&mut v, 0, &(t - 20_000_000).to_le_bytes());
@@ -199,7 +199,7 @@ fn std_info(attrs: u32) -> Vec<u8> {
     resident(0x10, "", &v, 0)
 }
 
-fn file_name(parent: u64, name: &str, ns: u8, size: u64, attrs: u32) -> Vec<u8> {
+pub(crate) fn file_name(parent: u64, name: &str, ns: u8, size: u64, attrs: u32) -> Vec<u8> {
     let n = utf16(name);
     let mut v = vec![0u8; 0x42 + n.len()];
     put(&mut v, 0, &(parent | 1 << 48).to_le_bytes());
@@ -214,7 +214,7 @@ fn file_name(parent: u64, name: &str, ns: u8, size: u64, attrs: u32) -> Vec<u8> 
 }
 
 /// An MFT record with its fixups applied.
-fn record(number: u32, flags: u16, base: u64, attrs: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn record(number: u32, flags: u16, base: u64, attrs: &[Vec<u8>]) -> Vec<u8> {
     let mut r = vec![0u8; RECORD];
     put(&mut r, 0, b"FILE");
     put(&mut r, 4, &0x30u16.to_le_bytes());
@@ -240,7 +240,7 @@ fn record(number: u32, flags: u16, base: u64, attrs: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Moves the last two bytes of every stride into the array at `array`.
-fn fixups_in(buf: &mut [u8], array: usize, usn: u16) {
+pub(crate) fn fixups_in(buf: &mut [u8], array: usize, usn: u16) {
     put(buf, array, &usn.to_le_bytes());
     for i in 1..=buf.len() / 512 {
         let at = i * 512 - 2;
@@ -251,7 +251,7 @@ fn fixups_in(buf: &mut [u8], array: usize, usn: u16) {
 }
 
 /// An index entry. `key` is `None` for the last entry.
-fn entry(file: u64, key: Option<&[u8]>, sub: Option<u64>) -> Vec<u8> {
+pub(crate) fn entry(file: u64, key: Option<&[u8]>, sub: Option<u64>) -> Vec<u8> {
     let key_len = key.map_or(0, <[u8]>::len);
     let body = if key.is_some() {
         align8(16 + key_len)
@@ -274,7 +274,7 @@ fn entry(file: u64, key: Option<&[u8]>, sub: Option<u64>) -> Vec<u8> {
     e
 }
 
-fn index_root(entries: &[Vec<u8>], has_sub: bool) -> Vec<u8> {
+pub(crate) fn index_root(entries: &[Vec<u8>], has_sub: bool) -> Vec<u8> {
     let body: Vec<u8> = entries.concat();
     let mut v = vec![0u8; 0x20];
     put(&mut v, 0, &0x30u32.to_le_bytes());
@@ -297,7 +297,7 @@ fn index_root(entries: &[Vec<u8>], has_sub: bool) -> Vec<u8> {
     v
 }
 
-fn indx_block(vcn: u64, entries: &[Vec<u8>], has_sub: bool) -> Vec<u8> {
+pub(crate) fn indx_block(vcn: u64, entries: &[Vec<u8>], has_sub: bool) -> Vec<u8> {
     let body: Vec<u8> = entries.concat();
     let mut b = vec![0u8; BLOCK];
     put(&mut b, 0, b"INDX");

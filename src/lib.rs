@@ -112,6 +112,8 @@ pub mod security;
 #[cfg(test)]
 pub mod test_volume;
 pub mod upcase;
+pub mod volinfo;
+pub mod write;
 
 /// Largest MFT record, in bytes.
 pub const MAX_RECORD: u32 = 64 * 1024;
