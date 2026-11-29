@@ -102,6 +102,10 @@ pub struct Node {
     /// The named `$DATA` attributes (alternate data streams), by name, in
     /// the order the record lists them. At most [`MAX_STREAMS`].
     pub streams: Vec<(String, Data)>,
+    /// The value of the `$SII` `$INDEX_ROOT` (`$Secure` only).
+    pub sii_root: Option<Vec<u8>>,
+    /// The `$SII` `$INDEX_ALLOCATION` (`$Secure` only).
+    pub sii_alloc: Option<Arc<FileData>>,
 }
 
 /// Most alternate data streams read from one file; the rest are ignored.
@@ -164,6 +168,8 @@ struct Collected {
     data_pieces: Vec<Piece>,
     root: Option<Vec<u8>>,
     alloc_pieces: Vec<Piece>,
+    sii_root: Option<Vec<u8>>,
+    sii_pieces: Vec<Piece>,
     reparse: bool,
     reparse_value: Option<Vec<u8>>,
     named: Vec<NamedPiece>,
@@ -197,6 +203,12 @@ impl Collected {
                 }
                 (attr::INDEX_ALLOCATION, Body::NonResident(n)) if a.name_is("$I30") => {
                     self.alloc_pieces.push(Piece::new(&n, a.flags));
+                }
+                (attr::INDEX_ROOT, Body::Resident(v)) if a.name_is("$SII") => {
+                    self.sii_root.get_or_insert_with(|| v.to_vec());
+                }
+                (attr::INDEX_ALLOCATION, Body::NonResident(n)) if a.name_is("$SII") => {
+                    self.sii_pieces.push(Piece::new(&n, a.flags));
                 }
                 (attr::DATA, body) if self.named.len() < MAX_NAMED_PIECES => {
                     let body = match body {
@@ -403,6 +415,11 @@ impl Ctx<'_> {
         let alloc = self
             .assemble(std::mem::take(&mut c.alloc_pieces), n, false)?
             .map(|(fd, ..)| Arc::new(fd));
+        let sii_alloc = match self.assemble(std::mem::take(&mut c.sii_pieces), n, false) {
+            Ok(found) => found.map(|(fd, ..)| Arc::new(fd)),
+            // Only `$Secure` has one; a damaged one must not hide the file.
+            Err(_) => None,
+        };
         let streams = self.streams(std::mem::take(&mut c.named), n);
         Ok(Node {
             number: n,
@@ -415,6 +432,8 @@ impl Ctx<'_> {
             reparse: c.reparse,
             reparse_value: c.reparse_value,
             streams,
+            sii_root: c.sii_root,
+            sii_alloc,
         })
     }
 

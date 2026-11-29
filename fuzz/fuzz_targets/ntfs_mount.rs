@@ -40,6 +40,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = volume.metadata(NodeId(node));
         let _ = volume.read_dir(NodeId(node));
         let _ = volume.open(NodeId(node), Stream::Data);
+        let _ = volume.security(NodeId(node));
     }
     let mut budget = MAX_ENTRIES;
     walk(&volume, root, 0, &mut budget);
@@ -61,6 +62,9 @@ fn walk(volume: &ntfs::Ntfs, dir: NodeId, depth: usize, budget: &mut usize) {
             *budget -= 1;
             let _ = volume.lookup(dir, entry.name);
             let _ = volume.metadata(entry.node);
+            if let Ok(Some(raw)) = volume.security(entry.node) {
+                let _ = ntfs::security::Descriptor::parse(&raw);
+            }
             let _ = volume.extents(entry.node, Stream::Data);
             read_some(volume, entry.node);
             if entry.is_browsable() {

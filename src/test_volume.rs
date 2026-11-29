@@ -20,6 +20,8 @@
 //! | 60, 61 | `init.bin` |
 //! | 70, 71 and 80, 81 | the two extents of `frag.bin` |
 
+pub mod secured;
+
 pub const CLUSTER: usize = 1024;
 pub const RECORD: usize = 1024;
 pub const BLOCK: usize = 2048;

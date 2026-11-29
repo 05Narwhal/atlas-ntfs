@@ -243,7 +243,14 @@ pub struct StdInfo {
     pub accessed: u64,
     /// File attribute flags.
     pub attrs: u32,
+    /// The id of the node's security descriptor in `$Secure`. Only the
+    /// 72-byte form (NTFS 3.0 and later) has one.
+    pub security_id: Option<u32>,
 }
+
+/// Bytes of the NTFS 3.0 form of `$STANDARD_INFORMATION`, which adds the
+/// security id (at 0x34).
+const STD_INFO_V3: usize = 0x48;
 
 impl StdInfo {
     /// Parses the value of a `$STANDARD_INFORMATION` attribute.
@@ -253,6 +260,11 @@ impl StdInfo {
             modified: u64_at(value, 8)?,
             accessed: u64_at(value, 0x18)?,
             attrs: u32_at(value, 0x20)?,
+            security_id: if value.len() >= STD_INFO_V3 {
+                Some(u32_at(value, 0x34)?)
+            } else {
+                None
+            },
         })
     }
 }

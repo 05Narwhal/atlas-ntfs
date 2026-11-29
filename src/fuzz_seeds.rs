@@ -7,7 +7,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::test_volume::{cyclic, standard};
+use super::security::tests::volume_descriptors;
+use super::test_volume::{cyclic, secured::secured, standard};
 use atlas_fs_core::fs::FileSystem;
 use atlas_fs_core::io::block::MemSource;
 
@@ -20,6 +21,11 @@ fn volumes() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("ntfs-standard", standard().trimmed()),
         ("ntfs-cyclic", cyclic().trimmed()),
+        // `$Secure` is at clusters 120 to 127, past the trimmed standard volume.
+        (
+            "ntfs-secured",
+            secured().image[..128 * super::test_volume::CLUSTER].to_vec(),
+        ),
     ]
 }
 
@@ -36,6 +42,15 @@ fn write_fuzz_seeds() {
     fs::create_dir_all(&mount_dir).expect("create seed directory");
     for (name, image) in volumes() {
         fs::write(mount_dir.join(name), &image).expect("write mount seed");
+    }
+    let security_dir = Path::new(&root).join("ntfs_security");
+    fs::create_dir_all(&security_dir).expect("create seed directory");
+    for (id, descriptor) in volume_descriptors() {
+        fs::write(
+            security_dir.join(format!("ntfs-descriptor-{id:x}")),
+            &descriptor,
+        )
+        .expect("write security seed");
     }
 }
 

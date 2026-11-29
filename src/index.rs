@@ -29,6 +29,8 @@ const BLOCK: &str = "NTFS index block";
 const INDX_MAGIC: u32 = u32::from_le_bytes(*b"INDX");
 /// The collation rule for file name indexes.
 pub const COLLATION_FILE_NAME: u32 = 1;
+/// The collation rule of `$SII`: unsigned 32-bit integers.
+pub const COLLATION_ULONG: u32 = 0x10;
 /// Entry flag: a sub-node VCN follows the key.
 const HAS_SUB: u16 = 1;
 /// Entry flag: the last entry of its node.
@@ -159,6 +161,11 @@ impl Tree {
             max_blocks,
             record,
         })
+    }
+
+    /// The collation rule the root names.
+    pub fn collation(&self) -> u32 {
+        self.collation
     }
 
     /// True when the root says the names are ordered as file names.
@@ -404,4 +411,57 @@ pub fn lookup_scan(tree: &Tree, up: &Upcase, want: &[u16]) -> Result<Option<u64>
         }
     }
     Ok(None)
+}
+
+/// The data of the view-index entry `entry` at `pos` of `buf`. A view index
+/// (`$SII`, `$SDH`, `$O`, `$R`, `$Q`) has no file reference: the first four
+/// bytes of an entry hold the offset and the length of its data instead.
+fn view_data<'a>(buf: &'a [u8], pos: usize, entry: &Entry<'_>, loc: Location) -> Result<&'a [u8]> {
+    let off = usize::from(u16_at(buf, pos)?);
+    let len = usize::from(u16_at(buf, pos.saturating_add(2))?);
+    let end = off
+        .checked_add(len)
+        .filter(|&e| off >= ENTRY_HEADER && e <= entry.len)
+        .ok_or_else(|| other(BLOCK, loc, "view entry data is outside its entry"))?;
+    le::bytes(buf, pos.saturating_add(off), end.saturating_sub(off))
+}
+
+/// Finds an entry of a view index by descending the B-tree. `cmp` orders
+/// the wanted key against an entry's key (`Less`: the wanted key sorts
+/// first). Returns a copy of the entry's data.
+pub fn lookup_view(
+    tree: &Tree,
+    cmp: &mut dyn FnMut(&[u8]) -> Result<Ordering>,
+) -> Result<Option<Vec<u8>>> {
+    let loc = Location::Object(tree.record);
+    let mut buf = tree.root.clone();
+    let (mut pos, mut end) = tree.range;
+    for _ in 0..=MAX_INDEX_DEPTH {
+        let mut next = None;
+        let mut at = pos;
+        while at < end {
+            let entry = parse_entry(&buf, at, end, BLOCK, loc)?;
+            let here = at;
+            at = at.saturating_add(entry.len);
+            if entry.last {
+                next = entry.sub;
+                break;
+            }
+            match cmp(entry.key)? {
+                Ordering::Equal => {
+                    return Ok(Some(view_data(&buf, here, &entry, loc)?.to_vec()));
+                }
+                Ordering::Less => {
+                    next = entry.sub;
+                    break;
+                }
+                Ordering::Greater => {}
+            }
+        }
+        let Some(vcn) = next else {
+            return Ok(None);
+        };
+        (pos, end) = tree.load(vcn, &mut buf)?;
+    }
+    Err(limit(BLOCK, loc, "index depth", MAX_INDEX_DEPTH as u64))
 }

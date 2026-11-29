@@ -80,7 +80,7 @@
     )
 )]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
@@ -108,6 +108,7 @@ pub mod node;
 pub mod record;
 pub mod reparse;
 pub mod runs;
+pub mod security;
 #[cfg(test)]
 pub mod test_volume;
 pub mod upcase;
@@ -157,6 +158,8 @@ pub struct Ntfs {
     mft: Arc<FileData>,
     upcase: Arc<Upcase>,
     info: VolumeInfo,
+    /// `$Secure`, opened on the first security query, and the descriptors read.
+    secure: Mutex<security::Cache>,
 }
 
 const _: () = {
@@ -231,6 +234,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
         mft,
         upcase: Arc::new(Upcase::fallback()),
         info: VolumeInfo::new(""),
+        secure: Mutex::new(security::Cache::default()),
     };
     fs.upcase = Arc::new(fs.load_upcase());
     fs.info = fs.volume_info();
@@ -343,6 +347,30 @@ impl Ntfs {
     }
 
     /// A file's node, refusing folders.
+    /// `$Secure`, opened once.
+    fn secure(&self) -> Result<Arc<security::Secure>> {
+        if let Some(s) = self
+            .secure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .secure
+            .clone()
+        {
+            return Ok(s);
+        }
+        let node = self
+            .ctx()
+            .load(security::SECURE_RECORD)
+            .map_err(|_| security::missing_secure())?;
+        let opened = Arc::new(security::Secure::new(node)?);
+        self.secure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .secure
+            .get_or_insert(opened.clone());
+        Ok(opened)
+    }
+
     fn file_node(&self, node: NodeId) -> Result<Node> {
         let n = self.ctx().load(node.0)?;
         if n.is_dir && !is_link(&n) {
@@ -631,6 +659,31 @@ impl FileSystem for Ntfs {
             return Ok(Arc::new(Resident(Vec::new())));
         };
         data_source(data)
+    }
+
+    fn security(&self, node: NodeId) -> Result<Option<Arc<[u8]>>> {
+        let n = self.ctx().load(node.0)?;
+        // A volume older than NTFS 3.0 keeps no descriptors; id 0 is none.
+        let Some(id) = n.std.and_then(|s| s.security_id).filter(|&id| id != 0) else {
+            return Ok(None);
+        };
+        if let Some(found) = self
+            .secure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+        {
+            return Ok(Some(found));
+        }
+        let Some(raw) = self.secure()?.descriptor(id)? else {
+            return Ok(None);
+        };
+        let shared: Arc<[u8]> = Arc::from(raw);
+        self.secure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put(id, shared.clone());
+        Ok(Some(shared))
     }
 
     fn xattrs(&self, node: NodeId) -> Result<Vec<XattrInfo>> {

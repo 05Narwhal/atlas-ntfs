@@ -26,3 +26,10 @@ path = "fuzz_targets/ntfs_mount.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ntfs_security"
+path = "fuzz_targets/ntfs_security.rs"
+test = false
+doc = false
+bench = false
