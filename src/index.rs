@@ -23,8 +23,8 @@ use super::{MAX_DIR_BLOCKS, MAX_DIR_ENTRIES, MAX_INDEX_BLOCK, MAX_INDEX_DEPTH};
 use atlas_fs_core::error::{CorruptKind, Corruption, Location, Result};
 use atlas_fs_core::io::block::BlockSource;
 
-const ROOT: &str = "NTFS index root";
-const BLOCK: &str = "NTFS index block";
+pub(crate) const ROOT: &str = "NTFS index root";
+pub(crate) const BLOCK: &str = "NTFS index block";
 /// `INDX`.
 const INDX_MAGIC: u32 = u32::from_le_bytes(*b"INDX");
 /// The collation rule for file name indexes.
@@ -32,11 +32,11 @@ pub const COLLATION_FILE_NAME: u32 = 1;
 /// The collation rule of `$SII`: unsigned 32-bit integers.
 pub const COLLATION_ULONG: u32 = 0x10;
 /// Entry flag: a sub-node VCN follows the key.
-const HAS_SUB: u16 = 1;
+pub(crate) const HAS_SUB: u16 = 1;
 /// Entry flag: the last entry of its node.
-const LAST: u16 = 2;
+pub(crate) const LAST: u16 = 2;
 /// Bytes of an entry before its key.
-const ENTRY_HEADER: usize = 16;
+pub(crate) const ENTRY_HEADER: usize = 16;
 
 /// One index entry, borrowing its node.
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +104,82 @@ pub fn parse_entry<'a>(
     })
 }
 
+/// What the header of an `$INDEX_ROOT` value says.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RootInfo {
+    pub collation: u32,
+    pub block_size: usize,
+    /// Where the root node's entries start and end in the value.
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Validates the header of an `$INDEX_ROOT` value of record `record`.
+pub(crate) fn parse_root(root: &[u8], record: u64) -> Result<RootInfo> {
+    let loc = Location::Object(record);
+    let collation = u32_at(root, 4)?;
+    let block_size = le::to_usize(u64::from(u32_at(root, 8)?), ROOT, "index block size")?;
+    if !(512..=MAX_INDEX_BLOCK as usize).contains(&block_size) || !block_size.is_multiple_of(512) {
+        return Err(invalid(ROOT, loc, "index block size", block_size as u64));
+    }
+    let entries = le::to_usize(u64::from(u32_at(root, 0x10)?), ROOT, "entries offset")?;
+    let length = le::to_usize(u64::from(u32_at(root, 0x14)?), ROOT, "index length")?;
+    let start = 0x10usize
+        .checked_add(entries)
+        .filter(|&s| entries >= 16 && s <= root.len())
+        .ok_or_else(|| invalid(ROOT, loc, "entries offset", entries as u64))?;
+    let end = 0x10usize
+        .checked_add(length)
+        .filter(|&e| e <= root.len() && e >= start)
+        .ok_or_else(|| invalid(ROOT, loc, "index length", length as u64))?;
+    Ok(RootInfo {
+        collation,
+        block_size,
+        start,
+        end,
+    })
+}
+
+/// Checks an `INDX` block read at byte `offset` as VCN `vcn`: signature,
+/// fixups (removed in place) and the entry range. Returns where the entries
+/// start and end.
+pub(crate) fn check_block(buf: &mut [u8], vcn: u64, offset: u64) -> Result<(usize, usize)> {
+    let magic = u32_at(buf, 0)?;
+    if magic != INDX_MAGIC {
+        return Err(Corruption::new(
+            BLOCK,
+            Location::Byte(offset),
+            CorruptKind::BadSignature {
+                expected: u64::from(INDX_MAGIC),
+                found: u64::from(magic),
+            },
+        )
+        .into());
+    }
+    apply_fixups(buf, 0x28, BLOCK, Location::Byte(offset))?;
+    if u64_at(buf, 0x10)? != vcn {
+        return Err(invalid(BLOCK, Location::Byte(offset), "block VCN", vcn));
+    }
+    let entries = le::to_usize(u64::from(u32_at(buf, 0x18)?), BLOCK, "entries offset")?;
+    let length = le::to_usize(u64::from(u32_at(buf, 0x1C)?), BLOCK, "index length")?;
+    let start = 0x18usize
+        .checked_add(entries)
+        .filter(|&s| entries >= 16 && s <= buf.len())
+        .ok_or_else(|| {
+            invalid(
+                BLOCK,
+                Location::Byte(offset),
+                "entries offset",
+                entries as u64,
+            )
+        })?;
+    let end = 0x18usize
+        .checked_add(length)
+        .filter(|&e| e <= buf.len() && e >= start)
+        .ok_or_else(|| invalid(BLOCK, Location::Byte(offset), "index length", length as u64))?;
+    Ok((start, end))
+}
+
 /// A directory's index: the root node and the way to its blocks.
 #[derive(Clone)]
 pub struct Tree {
@@ -120,24 +196,9 @@ pub struct Tree {
 impl Tree {
     /// Parses an `$INDEX_ROOT` value of record `record`.
     pub fn new(root: Vec<u8>, alloc: Option<Arc<FileData>>, record: u64) -> Result<Self> {
-        let loc = Location::Object(record);
-        let collation = u32_at(&root, 4)?;
-        let block_size = le::to_usize(u64::from(u32_at(&root, 8)?), ROOT, "index block size")?;
-        if !(512..=MAX_INDEX_BLOCK as usize).contains(&block_size)
-            || !block_size.is_multiple_of(512)
-        {
-            return Err(invalid(ROOT, loc, "index block size", block_size as u64));
-        }
-        let entries = le::to_usize(u64::from(u32_at(&root, 0x10)?), ROOT, "entries offset")?;
-        let length = le::to_usize(u64::from(u32_at(&root, 0x14)?), ROOT, "index length")?;
-        let start = 0x10usize
-            .checked_add(entries)
-            .filter(|&s| entries >= 16 && s <= root.len())
-            .ok_or_else(|| invalid(ROOT, loc, "entries offset", entries as u64))?;
-        let end = 0x10usize
-            .checked_add(length)
-            .filter(|&e| e <= root.len() && e >= start)
-            .ok_or_else(|| invalid(ROOT, loc, "index length", length as u64))?;
+        let info = parse_root(&root, record)?;
+        let (collation, block_size) = (info.collation, info.block_size);
+        let (start, end) = (info.start, info.end);
         let (unit, max_blocks) = match &alloc {
             Some(a) => {
                 let cluster = a.cluster_size();
@@ -190,40 +251,7 @@ impl Tree {
         buf.clear();
         buf.resize(self.block_size, 0);
         alloc.read_at(offset, buf)?;
-        let magic = u32_at(buf, 0)?;
-        if magic != INDX_MAGIC {
-            return Err(Corruption::new(
-                BLOCK,
-                Location::Byte(offset),
-                CorruptKind::BadSignature {
-                    expected: u64::from(INDX_MAGIC),
-                    found: u64::from(magic),
-                },
-            )
-            .into());
-        }
-        apply_fixups(buf, 0x28, BLOCK, Location::Byte(offset))?;
-        if u64_at(buf, 0x10)? != vcn {
-            return Err(invalid(BLOCK, Location::Byte(offset), "block VCN", vcn));
-        }
-        let entries = le::to_usize(u64::from(u32_at(buf, 0x18)?), BLOCK, "entries offset")?;
-        let length = le::to_usize(u64::from(u32_at(buf, 0x1C)?), BLOCK, "index length")?;
-        let start = 0x18usize
-            .checked_add(entries)
-            .filter(|&s| entries >= 16 && s <= buf.len())
-            .ok_or_else(|| {
-                invalid(
-                    BLOCK,
-                    Location::Byte(offset),
-                    "entries offset",
-                    entries as u64,
-                )
-            })?;
-        let end = 0x18usize
-            .checked_add(length)
-            .filter(|&e| e <= buf.len() && e >= start)
-            .ok_or_else(|| invalid(BLOCK, Location::Byte(offset), "index length", length as u64))?;
-        Ok((start, end))
+        check_block(buf, vcn, offset)
     }
 }
 
