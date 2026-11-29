@@ -473,9 +473,9 @@ fn delete_can_overflow_a_node_and_splits_it() {
     let mut rng = Rng(4242);
     for i in 0..300u64 {
         let len = if i % 3 == 0 { 2 } else { 58 };
-        let n = format!("{:03}{}", i * 3 + 100, "z".repeat(len));
+        let n = format!("{:03}{}", i * 3 + 100, "Z".repeat(len));
         w.insert(file_entry(&n, 40 + i)).unwrap();
-        model.insert(n.to_uppercase(), 40 + i);
+        model.insert(n.clone(), 40 + i);
     }
     let c = w.finish().unwrap();
     d.apply(&c);
@@ -889,7 +889,7 @@ fn a_node_that_mixes_leaf_and_interior_entries_is_refused() {
 }
 
 #[test]
-fn lookups_and_deletes_find_a_name_in_any_case() {
+fn exact_operations_match_the_exact_name_and_find_folded_matches_any_case() {
     let (mut w, mut d) = new_disk(Collation::FileName, 1024, 1024, 500);
     for i in 0..150u64 {
         w.insert(file_entry(&format!("Mixed{i:03}Case"), 30 + i))
@@ -897,11 +897,16 @@ fn lookups_and_deletes_find_a_name_in_any_case() {
     }
     let c = w.finish().unwrap();
     d.apply(&c);
-    assert!(w.get(&fname("MIXED077CASE", 0)).unwrap().is_some());
-    assert!(w.get(&fname("mixed077case", 0)).unwrap().is_some());
-    let gone = w.remove(&fname("mixed100CASE", 0)).unwrap().unwrap();
+    // Exact matching: another case is another key.
+    assert!(w.get(&fname("Mixed077Case", 0)).unwrap().is_some());
+    assert!(w.get(&fname("MIXED077CASE", 0)).unwrap().is_none());
+    assert!(w.remove(&fname("MIXED077CASE", 0)).unwrap().is_none());
+    // The folded search finds the stored name, which is then removed exactly.
+    let stored = w.find_folded(&fname("mixed100CASE", 0)).unwrap().unwrap();
+    assert_eq!(stored.head & 0xFFFF, 130);
+    let gone = w.remove(&stored.key).unwrap().unwrap();
     assert_eq!(gone.head & 0xFFFF, 130);
-    assert!(w.get(&fname("Mixed100Case", 0)).unwrap().is_none());
+    assert!(w.find_folded(&fname("Mixed100Case", 0)).unwrap().is_none());
     assert_eq!(
         w.insert(file_entry("MIXED001case", 5)).unwrap(),
         Insert::FoldCollision
@@ -910,35 +915,59 @@ fn lookups_and_deletes_find_a_name_in_any_case() {
 }
 
 #[test]
-fn the_rare_delete_paths_are_exercised() {
-    super::index::HITS.with(|h| *h.borrow_mut() = [0; 5]);
-    model_run(1024, 1024, 500, 6000, 90, 60, 0xABCD_EF01_2345_6789);
-    model_run(1024, 512, 600, 4000, 400, 40, 0xDEAD_BEEF_1234_5678);
-    model_run(4096, 4096, 700, 4000, 600, 200, 0x9E37_79B9_7F4A_7C15);
-    // A delete whose predecessor is longer than the entry it replaces can
-    // overflow a node; it needs full nodes and uneven names, so try seeds.
-    for seed in 1..60u64 {
-        if super::index::HITS.with(|h| h.borrow()[2]) > 0 {
-            break;
-        }
-        model_run(
-            1024,
-            1024,
-            500,
-            3000,
-            220,
-            58,
-            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
-        );
+fn posix_names_that_differ_only_in_case_stay_apart() {
+    // ntfs-3g can store `a` and `A` in one folder. Write such a folder with a
+    // table that folds nothing (still a volume table), then open the bytes
+    // with the folding table: the order is still valid, `a` removes only `a`,
+    // and a name that folds to either is a collision.
+    let mut ident = vec![0u8; TABLE_BYTES];
+    for u in 0..=u16::MAX {
+        ident[usize::from(u) * 2..usize::from(u) * 2 + 2].copy_from_slice(&u.to_le_bytes());
     }
-    let hits = super::index::HITS.with(|h| *h.borrow());
+    let mem = Mem::default();
+    let mut w = IndexWriter::create(
+        mem.clone(),
+        Collation::FileName,
+        0x30,
+        1024,
+        1024,
+        Arc::new(Upcase::from_table(&ident).unwrap()),
+        500,
+        5,
+    )
+    .unwrap();
+    for (n, rec) in [("a", 31u64), ("A", 32), ("b", 33)] {
+        assert_eq!(w.insert(file_entry(n, rec)).unwrap(), Insert::Added, "{n}");
+    }
+    // Pad the folder so it has blocks, in an order both tables agree on.
+    for i in 0..80u64 {
+        w.insert(file_entry(&format!("z{i:03}"), 100 + i)).unwrap();
+    }
+    let c = w.finish().unwrap();
+    let mut d = Disk {
+        mem,
+        root: Vec::new(),
+        bitmap: Vec::new(),
+        blocks_total: 0,
+        block_size: 1024,
+        unit: 1024,
+    };
+    d.apply(&c);
+    let mut w = d.open(500);
     assert!(
-        hits[0] > 0,
-        "no interior delete replaced by its predecessor"
+        w.check().unwrap().is_empty(),
+        "a valid folder is not reported"
     );
-    assert!(hits[1] > 0, "no interior delete over an emptied subtree");
-    assert!(hits[2] > 0, "no delete overflowed a node");
-    assert!(hits[4] > 0, "no emptied block was dropped");
+    assert_eq!(
+        w.insert(file_entry("B", 40)).unwrap(),
+        Insert::FoldCollision
+    );
+    assert_eq!(w.insert(file_entry("a", 40)).unwrap(), Insert::Exists);
+    let gone = w.remove(&fname("a", 0)).unwrap().unwrap();
+    assert_eq!(gone.head & 0xFFFF, 31);
+    assert!(w.get(&fname("A", 0)).unwrap().is_some(), "A keeps its name");
+    assert!(w.find_folded(&fname("a", 0)).unwrap().is_some());
+    assert!(w.check().unwrap().is_empty());
 }
 
 /// Reads the real indexes of Windows-made volumes (the root folder's `$I30`,

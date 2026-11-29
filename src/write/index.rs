@@ -94,11 +94,13 @@ impl Collation {
     }
 }
 
-/// Orders keys. The file name order folds by the volume's `$UpCase` and
-/// nothing else: two names that fold equal are the same key, so a lookup or
-/// a delete finds a name in any case, and [`Self::same_name`] tells an
-/// insert whether the equal key is exactly the same name or only a name that
-/// folds to it.
+/// Orders keys. The file name order folds by the volume's `$UpCase` and then
+/// compares the binary units (design §5.4), so two names that fold equal
+/// (ntfs-3g can store `a` and `A` side by side in a POSIX folder) have a
+/// fixed order and lie next to each other. Exact operations (`get`,
+/// `remove`, `replace`) match the exact name; [`IndexWriter::find_folded`]
+/// matches by folding alone; an insert reports a different name that folds
+/// equal as [`Insert::FoldCollision`].
 struct Cmp {
     collation: Collation,
     up: Arc<Upcase>,
@@ -129,7 +131,9 @@ impl Cmp {
         Ok(match self.collation {
             Collation::FileName => {
                 let (x, y) = (FileName::parse(a)?, FileName::parse(b)?);
-                self.up.compare(units(x.name), units(y.name))
+                self.up
+                    .compare(units(x.name), units(y.name))
+                    .then_with(|| units(x.name).cmp(units(y.name)))
             }
             Collation::ULong => word(a, 0)?.cmp(&word(b, 0)?),
             Collation::SecurityHash => word(a, 0)?
@@ -139,14 +143,20 @@ impl Cmp {
         })
     }
 
-    /// True when two keys that compare equal are the very same name (always
-    /// for the view indexes).
-    fn same_name(&self, a: &[u8], b: &[u8]) -> Result<bool> {
+    /// Orders names by folding alone: equal means "the same name in some case".
+    fn fold_order(&self, a: &[u8], b: &[u8]) -> Result<Ordering> {
         if self.collation != Collation::FileName {
-            return Ok(true);
+            return self.order(a, b);
         }
         let (x, y) = (FileName::parse(a)?, FileName::parse(b)?);
-        Ok(units(x.name).eq(units(y.name)))
+        Ok(self.up.compare(units(x.name), units(y.name)))
+    }
+
+    /// True when two different names fold to the same name.
+    fn fold_equal(&self, a: &[u8], b: &[u8]) -> Result<bool> {
+        Ok(self.collation == Collation::FileName
+            && self.fold_order(a, b)? == Ordering::Equal
+            && self.order(a, b)? != Ordering::Equal)
     }
 
     /// Checks a key the caller wants to insert.
@@ -793,12 +803,21 @@ impl<S: IndexStore> IndexWriter<S> {
     }
 
     fn find(&self, at: At, key: &[u8]) -> Result<(usize, bool)> {
+        self.find_by(at, key, false)
+    }
+
+    fn find_by(&self, at: At, key: &[u8], fold_only: bool) -> Result<(usize, bool)> {
         let entries = &self.node(at).entries;
         let (mut lo, mut hi) = (0usize, entries.len());
         while lo < hi {
             let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
             let Some(e) = entries.get(mid) else { break };
-            match self.cmp.order(key, &e.key)? {
+            let ord = if fold_only {
+                self.cmp.fold_order(key, &e.key)?
+            } else {
+                self.cmp.order(key, &e.key)?
+            };
+            match ord {
                 Ordering::Equal => return Ok((mid, true)),
                 Ordering::Less => hi = mid,
                 Ordering::Greater => lo = mid.saturating_add(1),
@@ -870,16 +889,7 @@ impl<S: IndexStore> IndexWriter<S> {
         if found {
             return match mode {
                 Mode::Insert => {
-                    let existing = self.node(at).entries.get(pos).map(|e| e.key.clone());
-                    let same = match existing {
-                        Some(k) => cmp.same_name(&entry.key, &k)?,
-                        None => true,
-                    };
-                    ctx.outcome = if same {
-                        Insert::Exists
-                    } else {
-                        Insert::FoldCollision
-                    };
+                    ctx.outcome = Insert::Exists;
                     Ok(None)
                 }
                 Mode::Replace => {
@@ -893,6 +903,21 @@ impl<S: IndexStore> IndexWriter<S> {
                     self.settle(at)
                 }
             };
+        }
+        if mode == Mode::Insert {
+            // Names that fold equal lie next to each other, so the entries
+            // on both sides of the place, at every level, are the ones to ask.
+            let n = self.node(at);
+            let near = pos
+                .checked_sub(1)
+                .and_then(|p| n.entries.get(p))
+                .into_iter();
+            for e in near.chain(n.entries.get(pos)) {
+                if cmp.fold_equal(&entry.key, &e.key)? {
+                    ctx.outcome = Insert::FoldCollision;
+                    return Ok(None);
+                }
+            }
         }
         if self.node(at).end_sub.is_none() {
             if mode == Mode::Replace {
@@ -1259,6 +1284,29 @@ impl<S: IndexStore> IndexWriter<S> {
             for _ in 0..=MAX_INDEX_DEPTH {
                 w.load_at(at)?;
                 let (pos, found) = w.find(at, key)?;
+                if found {
+                    return Ok(w.node(at).entries.get(pos).cloned().map(Entry::stripped));
+                }
+                if w.node(at).end_sub.is_none() {
+                    return Ok(None);
+                }
+                at = At::Block(w.child_at(at, pos)?);
+            }
+            Err(limit(BLOCK, w.loc(), "index depth", MAX_INDEX_DEPTH as u64))
+        })
+    }
+
+    /// The entry whose name is `key` in any case (folding by `$UpCase` alone).
+    /// When several stored names fold equal (ntfs-3g POSIX names), one of
+    /// them. N3 uses it to turn the name a user typed into the exact stored
+    /// name, then removes by that.
+    pub fn find_folded(&mut self, key: &[u8]) -> Result<Option<Entry>> {
+        self.guard(|w| {
+            w.cmp.validate(key)?;
+            let mut at = At::Root;
+            for _ in 0..=MAX_INDEX_DEPTH {
+                w.load_at(at)?;
+                let (pos, found) = w.find_by(at, key, true)?;
                 if found {
                     return Ok(w.node(at).entries.get(pos).cloned().map(Entry::stripped));
                 }
