@@ -33,7 +33,7 @@ use atlas_fs_core::io::block::MemSource;
 pub(crate) const CLUSTER: usize = 1024;
 pub(crate) const CLUSTERS: usize = 512;
 pub(crate) const MFT_RECORDS: usize = 28;
-const MFT_AT: usize = 4 * CLUSTER;
+pub(crate) const MFT_AT: usize = 4 * CLUSTER;
 const LOG_AT: usize = 40 * CLUSTER;
 const UPCASE_AT: usize = 56 * CLUSTER;
 /// Record numbers.

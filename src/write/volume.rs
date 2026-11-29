@@ -245,7 +245,7 @@ fn hibernated(fs: &Ntfs) -> Result<bool> {
 }
 
 /// Record `n` of `$MFT` read raw (its fixups not applied).
-fn raw_mft_record(fs: &Ntfs, n: u64) -> Result<Vec<u8>> {
+pub(super) fn raw_mft_record(fs: &Ntfs, n: u64) -> Result<Vec<u8>> {
     let size = u64::from(fs.geo.record_size);
     let at = n.checked_mul(size).ok_or(Error::NotFound { node: n })?;
     let mut buf = vec![0u8; le::to_usize(size, "NTFS $MFT", "record size")?];

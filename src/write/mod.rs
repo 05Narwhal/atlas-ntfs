@@ -9,11 +9,14 @@
 
 pub mod alloc;
 pub mod logfile;
+pub mod mft;
 pub mod record;
 pub mod runs;
 pub mod volume;
 
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+mod placement_tests;
 #[cfg(test)]
 mod volume_tests;

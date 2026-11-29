@@ -109,8 +109,12 @@ impl Bits {
         }
         // A piece that was the short last one gets zero bytes appended.
         let new_len = |idx: u64| -> usize {
-            usize::try_from(bytes.saturating_sub(idx.saturating_mul(PIECE as u64)).min(PIECE as u64))
-                .unwrap_or(PIECE)
+            usize::try_from(
+                bytes
+                    .saturating_sub(idx.saturating_mul(PIECE as u64))
+                    .min(PIECE as u64),
+            )
+            .unwrap_or(PIECE)
         };
         for (idx, p) in self.pieces.iter_mut() {
             let want = new_len(*idx);
@@ -137,13 +141,7 @@ impl Bits {
                     src.read_at(offset, dst)?;
                 }
             }
-            self.pieces.insert(
-                idx,
-                Piece {
-                    data,
-                    dirty: false,
-                },
-            );
+            self.pieces.insert(idx, Piece { data, dirty: false });
         }
         self.pieces
             .get_mut(&idx)
@@ -182,7 +180,7 @@ impl Bits {
             }
             while q < qend {
                 let byte = usize::try_from(q / 8).unwrap_or(usize::MAX);
-                if q % 64 == 0 && q.saturating_add(64) <= qend {
+                if q.is_multiple_of(64) && q.saturating_add(64) <= qend {
                     let word = piece
                         .data
                         .get(byte..byte.saturating_add(8))
@@ -194,10 +192,14 @@ impl Bits {
                         continue;
                     }
                     return Ok(Some(
-                        base.saturating_add(q).saturating_add(u64::from(hit.trailing_zeros())),
+                        base.saturating_add(q)
+                            .saturating_add(u64::from(hit.trailing_zeros())),
                     ));
                 }
-                let set = piece.data.get(byte).is_some_and(|b| b & (1u8 << (q % 8)) != 0);
+                let set = piece
+                    .data
+                    .get(byte)
+                    .is_some_and(|b| b & (1u8 << (q % 8)) != 0);
                 if set == want {
                     return Ok(Some(base.saturating_add(q)));
                 }
@@ -241,12 +243,12 @@ impl Bits {
             let qend = piece_end.saturating_sub(base);
             while q < qend {
                 let byte = usize::try_from(q / 8).unwrap_or(usize::MAX);
-                if q % 8 == 0 && q.saturating_add(8) <= qend {
+                if q.is_multiple_of(8) && q.saturating_add(8) <= qend {
                     let whole = (qend.saturating_sub(q) / 8) as usize;
                     if let Some(s) = piece.data.get_mut(byte..byte.saturating_add(whole)) {
                         s.fill(if value { 0xFF } else { 0 });
                     }
-                    q = q.saturating_add(whole as u64 * 8);
+                    q = q.saturating_add((whole as u64).saturating_mul(8));
                 } else {
                     if let Some(b) = piece.data.get_mut(byte) {
                         if value {
@@ -313,6 +315,15 @@ impl Bits {
             }
         }
         out
+    }
+
+    /// Marks every piece changed (all are loaded first): the whole array is to be written.
+    pub fn mark_all_dirty(&mut self) -> Result<()> {
+        let last = self.bytes.div_ceil(PIECE as u64);
+        for idx in 0..last {
+            self.piece(idx)?.dirty = true;
+        }
+        Ok(())
     }
 
     /// True when a piece is waiting to be written.
@@ -671,15 +682,20 @@ mod tests {
         let mut data = vec![0u8; PIECE * 3];
         data[PIECE + 5] = 0xFF;
         let mut b = bits_of(data, (PIECE as u64) * 24);
-        assert_eq!(b.find(0, PIECE as u64 * 24, true).unwrap(), Some(PIECE as u64 * 8 + 40));
+        assert_eq!(
+            b.find(0, PIECE as u64 * 24, true).unwrap(),
+            Some(PIECE as u64 * 8 + 40)
+        );
         assert!(!b.is_dirty());
-        b.set_range(PIECE as u64 * 16 + 1, PIECE as u64 * 16 + 9, true).unwrap();
+        b.set_range(PIECE as u64 * 16 + 1, PIECE as u64 * 16 + 9, true)
+            .unwrap();
         let dirty = b.take_dirty();
         assert_eq!(dirty.len(), 1);
         assert_eq!(dirty[0].0, PIECE as u64 * 2);
         assert!(b.take_dirty().is_empty());
         // A range across two pieces dirties both.
-        b.set_range(PIECE as u64 * 8 - 4, PIECE as u64 * 8 + 4, true).unwrap();
+        b.set_range(PIECE as u64 * 8 - 4, PIECE as u64 * 8 + 4, true)
+            .unwrap();
         assert_eq!(b.take_dirty().len(), 2);
     }
 
@@ -747,7 +763,10 @@ mod tests {
         let lens: Vec<u64> = r.iter().map(|x| x.len).collect();
         assert_eq!(lens.iter().sum::<u64>(), 9);
         // 5 and 4 whole, in LCN order; the 3-run is left alone.
-        assert_eq!(r.iter().map(|x| x.lcn).collect::<Vec<_>>(), vec![Some(2), Some(20)]);
+        assert_eq!(
+            r.iter().map(|x| x.lcn).collect::<Vec<_>>(),
+            vec![Some(2), Some(20)]
+        );
         assert!(!m.is_used(10).unwrap());
     }
 
@@ -785,9 +804,17 @@ mod tests {
         assert_eq!(m.alloc(4).unwrap().len(), 1);
         // A range that is not allocated cannot be freed.
         let mut m = all_free(16);
-        let bad = [Run { vcn: 0, len: 2, lcn: Some(3) }];
+        let bad = [Run {
+            vcn: 0,
+            len: 2,
+            lcn: Some(3),
+        }];
         assert!(m.free(&bad).is_err());
-        let out = [Run { vcn: 0, len: 2, lcn: Some(15) }];
+        let out = [Run {
+            vcn: 0,
+            len: 2,
+            lcn: Some(15),
+        }];
         assert!(m.free(&out).is_err());
         assert_eq!(m.withheld(), 0);
     }
@@ -846,7 +873,11 @@ mod tests {
             let clusters = 200 + rnd() % 3000;
             let mut bytes = vec![0u8; clusters.div_ceil(8) as usize];
             for b in bytes.iter_mut() {
-                *b = if rnd() % 3 == 0 { (rnd() & 0xFF) as u8 } else { 0 };
+                *b = if rnd() % 3 == 0 {
+                    (rnd() & 0xFF) as u8
+                } else {
+                    0
+                };
             }
             let mut m = map(bytes, clusters);
             let mut model = used(&mut m);
@@ -878,6 +909,7 @@ mod tests {
     /// except for a hole at the end. Run with `--ignored --nocapture`.
     #[test]
     #[ignore = "timing"]
+    #[allow(clippy::print_stdout)]
     fn time_a_scan_over_a_big_bitmap() {
         let clusters = 32u64 * 1024 * 1024 * 8;
         let mut bytes = vec![0xFFu8; (clusters / 8) as usize];
@@ -886,6 +918,10 @@ mod tests {
         let mut m = map(bytes, clusters);
         let t = std::time::Instant::now();
         let r = m.alloc(600).unwrap();
-        println!("alloc over 32 MiB bitmap: {:?} ({:?})", t.elapsed(), r[0].lcn);
+        println!(
+            "alloc over 32 MiB bitmap: {:?} ({:?})",
+            t.elapsed(),
+            r[0].lcn
+        );
     }
 }

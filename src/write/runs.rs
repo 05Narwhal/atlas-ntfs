@@ -175,7 +175,11 @@ mod tests {
     }
 
     fn hole(vcn: u64, len: u64) -> Run {
-        Run { vcn, len, lcn: None }
+        Run {
+            vcn,
+            len,
+            lcn: None,
+        }
     }
 
     #[test]

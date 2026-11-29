@@ -268,7 +268,11 @@ fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
 
 fn put_name(buf: &mut [u8], at: usize, name: &[u16]) {
     for (i, u) in name.iter().enumerate() {
-        put(buf, at.saturating_add(i.saturating_mul(2)), &u.to_le_bytes());
+        put(
+            buf,
+            at.saturating_add(i.saturating_mul(2)),
+            &u.to_le_bytes(),
+        );
     }
 }
 
@@ -373,7 +377,7 @@ impl Rec {
     /// The record as `size` bytes with fixups, using update sequence number
     /// `usn` for this write (callers pass [`next_usn`] of the last one).
     pub fn encode_with(&self, size: usize, usn: u16) -> Result<Vec<u8>> {
-        if size < STRIDE || size % STRIDE != 0 || size > crate::MAX_RECORD as usize {
+        if size < STRIDE || !size.is_multiple_of(STRIDE) || size > crate::MAX_RECORD as usize {
             return Err(invalid(
                 STRUCTURE,
                 Location::Object(self.number),
@@ -392,10 +396,18 @@ impl Rec {
         put(&mut buf, 0x12, &self.links.to_le_bytes());
         put(&mut buf, 0x14, &le16(first));
         put(&mut buf, 0x16, &self.flags.to_le_bytes());
-        put(&mut buf, 0x1C, &u32::try_from(size).unwrap_or(0).to_le_bytes());
+        put(
+            &mut buf,
+            0x1C,
+            &u32::try_from(size).unwrap_or(0).to_le_bytes(),
+        );
         put(&mut buf, 0x20, &self.base.to_le_bytes());
         put(&mut buf, 0x28, &self.next_id.to_le_bytes());
-        put(&mut buf, 0x2C, &u32::try_from(self.number).unwrap_or(0).to_le_bytes());
+        put(
+            &mut buf,
+            0x2C,
+            &u32::try_from(self.number).unwrap_or(0).to_le_bytes(),
+        );
         let mut pos = first;
         for a in &self.attrs {
             let bytes = a.encode()?;
@@ -412,7 +424,11 @@ impl Rec {
         }
         put(&mut buf, pos, &attr::END.to_le_bytes());
         pos = pos.saturating_add(8);
-        put(&mut buf, 0x18, &u32::try_from(pos).unwrap_or(0).to_le_bytes());
+        put(
+            &mut buf,
+            0x18,
+            &u32::try_from(pos).unwrap_or(0).to_le_bytes(),
+        );
         // Fixups: the number in the array and at the end of every stride.
         put(&mut buf, 0x30, &usn.to_le_bytes());
         for i in 1..=strides {
@@ -421,7 +437,11 @@ impl Rec {
                 buf.get(at).copied().unwrap_or(0),
                 buf.get(at.saturating_add(1)).copied().unwrap_or(0),
             ];
-            put(&mut buf, 0x30usize.saturating_add(i.saturating_mul(2)), &saved);
+            put(
+                &mut buf,
+                0x30usize.saturating_add(i.saturating_mul(2)),
+                &saved,
+            );
             put(&mut buf, at, &usn.to_le_bytes());
         }
         Ok(buf)
@@ -467,9 +487,17 @@ impl Rec {
                     crate::node::MAX_RAW_ATTRS as u64,
                 ));
             }
-            let len = to_usize(u64::from(u32_at(buf, pos.saturating_add(4))?), STRUCTURE, "attribute length")?;
+            let len = to_usize(
+                u64::from(u32_at(buf, pos.saturating_add(4))?),
+                STRUCTURE,
+                "attribute length",
+            )?;
             if len < 0x10 || len % 8 != 0 || pos.saturating_add(len) > hdr.used {
-                return Err(other(STRUCTURE, loc, "attribute length is outside the record"));
+                return Err(other(
+                    STRUCTURE,
+                    loc,
+                    "attribute length is outside the record",
+                ));
             }
             let a = le::bytes(buf, pos, len)?;
             rec.attrs.push(parse_attr(a, loc)?);
@@ -498,7 +526,11 @@ fn parse_attr(a: &[u8], loc: Location) -> Result<Attr> {
         }
         let runs_off = usize::from(u16_at(a, 0x20)?);
         if runs_off < NONRES_HEADER || runs_off > a.len() {
-            return Err(other(STRUCTURE, loc, "run list offset is outside the attribute"));
+            return Err(other(
+                STRUCTURE,
+                loc,
+                "run list offset is outside the attribute",
+            ));
         }
         let start_vcn = u64_at(a, 0x10)?;
         let mut list = RunList::new();
@@ -526,7 +558,9 @@ fn parse_attr(a: &[u8], loc: Location) -> Result<Attr> {
             allocated: u64_at(a, 0x28)?,
             real: u64_at(a, 0x30)?,
             init: u64_at(a, 0x38)?,
-            compressed: if runs_off >= NONRES_HEADER_COMPRESSED && name_off >= NONRES_HEADER_COMPRESSED {
+            compressed: if runs_off >= NONRES_HEADER_COMPRESSED
+                && name_off >= NONRES_HEADER_COMPRESSED
+            {
                 Some(u64_at(a, 0x40)?)
             } else {
                 None
@@ -563,8 +597,7 @@ fn start_vcn(a: &Attr) -> u64 {
 
 /// The order Windows keeps a record's attributes in.
 fn compare(a: &Attr, b: &Attr, up: &Upcase) -> Ordering {
-    a.ty
-        .cmp(&b.ty)
+    a.ty.cmp(&b.ty)
         .then_with(|| up.compare(a.name.iter().copied(), b.name.iter().copied()))
         .then_with(|| match (&a.value, &b.value) {
             (Value::Resident { data: x, .. }, Value::Resident { data: y, .. })
@@ -593,6 +626,11 @@ pub struct ListEntry {
 }
 
 impl ListEntry {
+    /// An entry is never empty (kept for the len convention).
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
     /// Bytes the entry takes.
     pub fn len(&self) -> usize {
         align8(LIST_ENTRY.saturating_add(self.name.len().saturating_mul(2)))
@@ -601,7 +639,9 @@ impl ListEntry {
 
 /// Encodes `entries` (already in list order).
 pub fn encode_list(entries: &[ListEntry]) -> Vec<u8> {
-    let total = entries.iter().fold(0usize, |n, e| n.saturating_add(e.len()));
+    let total = entries
+        .iter()
+        .fold(0usize, |n, e| n.saturating_add(e.len()));
     let mut out = vec![0u8; total];
     let mut pos = 0usize;
     for e in entries {
@@ -617,7 +657,11 @@ pub fn encode_list(entries: &[ListEntry]) -> Vec<u8> {
             ],
         );
         put(&mut out, pos.saturating_add(8), &e.start_vcn.to_le_bytes());
-        put(&mut out, pos.saturating_add(0x10), &e.file_ref.to_le_bytes());
+        put(
+            &mut out,
+            pos.saturating_add(0x10),
+            &e.file_ref.to_le_bytes(),
+        );
         put(&mut out, pos.saturating_add(0x18), &e.id.to_le_bytes());
         put_name(&mut out, pos.saturating_add(LIST_ENTRY), &e.name);
         pos = pos.saturating_add(len);
@@ -681,6 +725,13 @@ pub struct Placement<'a> {
     pub cluster_size: u64,
     /// `$UpCase`, for the attribute order.
     pub upcase: &'a Upcase,
+    /// The extension records the file already has, `(number, sequence)`: used
+    /// first, with their sequence numbers kept; the ones not needed come back
+    /// in [`Placed::freed`].
+    pub reuse: Vec<(u64, u16)>,
+    /// A type whose extent at VCN 0 never leaves the base record (`$DATA` of
+    /// `$MFT`: the reader finds the extension records through it).
+    pub pin_first_extent: Option<u32>,
     /// Hands out a free MFT record: `(number, sequence)`.
     pub alloc_record: &'a mut dyn FnMut() -> Result<(u64, u16)>,
     /// Hands out clusters for a non-resident attribute list of that many
@@ -691,21 +742,57 @@ pub struct Placement<'a> {
 /// The records a file occupies after placement.
 #[derive(Debug, Clone)]
 pub struct Placed {
-    /// The base record first, then the extension records.
+    /// The base record first, then the extension records. Commit the
+    /// extension records before the base (design §4.3 step 3).
     pub records: Vec<Rec>,
     /// The non-resident attribute list's clusters and bytes, if any.
     pub list: Option<ListData>,
+    /// Numbers of reused extension records that are no longer needed.
+    pub freed: Vec<u64>,
+}
+
+/// The smallest room the pinned first extent is tried with.
+const MIN_PINNED_ROOM: usize = 0x60;
+
+fn record_full(size: usize) -> Error {
+    Error::NoSpace {
+        needed: size as u64,
+        free: 0,
+        what: "record full",
+    }
+}
+
+/// Merges `base` and its extension records into one attribute list of a base
+/// record: the file as a whole, ready for [`place`]. The attribute list is
+/// dropped (placement builds a new one) and the attributes are numbered anew.
+pub fn flatten(mut base: Rec, exts: Vec<Rec>) -> Result<Rec> {
+    base.attrs.retain(|a| a.ty != attr::ATTRIBUTE_LIST);
+    let mut next = base
+        .attrs
+        .iter()
+        .map(|a| a.id)
+        .max()
+        .map_or(0, |m| m.saturating_add(1));
+    for e in exts {
+        for mut a in e.attrs {
+            a.id = next;
+            next = next.saturating_add(1);
+            base.attrs.push(a);
+        }
+    }
+    base.next_id = base.next_id.max(next);
+    Ok(base)
 }
 
 /// Fits the attributes of `base` into one record, or into a base record plus
-/// extension records with an `$ATTRIBUTE_LIST` (design §5.3). Extension
-/// records come from `place.alloc_record` and are returned in the order they
-/// must be committed (before the base).
+/// extension records with an `$ATTRIBUTE_LIST` (design §5.3).
 ///
 /// `$STANDARD_INFORMATION` and the list stay in the base. The largest
 /// non-resident attributes move first, then the largest resident ones. A
 /// non-resident attribute whose runs do not fit one record continues in more
-/// extents (start VCN above 0), whose size fields are 0.
+/// extents (start VCN above 0), whose size fields are 0. Records handed out by
+/// the callbacks before an error are the caller's to take back (roll back the
+/// allocator's savepoint).
 pub fn place(mut base: Rec, ctx: &mut Placement<'_>) -> Result<Placed> {
     let size = ctx.record_size;
     // Any list a previous layout left is rebuilt from scratch.
@@ -715,11 +802,45 @@ pub fn place(mut base: Rec, ctx: &mut Placement<'_>) -> Result<Placed> {
         return Ok(Placed {
             records: vec![base],
             list: None,
+            freed: ctx.reuse.iter().map(|r| r.0).collect(),
         });
     }
-    // Candidates to move, biggest non-resident first, then biggest resident.
+    let pinned = ctx.pin_first_extent.and_then(|ty| {
+        base.attrs.iter().position(|a| {
+            a.ty == ty && matches!(a.value, Value::NonResident(_)) && start_vcn(a) == 0
+        })
+    });
+    let Some(at) = pinned else {
+        return place_moving(&base, None, ctx)?.ok_or_else(|| record_full(size));
+    };
+    // The first extent keeps as many runs as the base record has room for;
+    // the rest become more extents. Tried from the largest first extent down.
+    let mut room0 = ext_room(size);
+    while room0 >= MIN_PINNED_ROOM {
+        let mut cand = base.clone();
+        let a = cand.attrs.remove(at);
+        cand.attrs.extend(split_nonres(&a, room0, ext_room(size))?);
+        cand.sort(ctx.upcase);
+        if let Some(p) = place_moving(&cand, ctx.pin_first_extent, ctx)? {
+            return Ok(p);
+        }
+        room0 = room0.saturating_sub(64);
+    }
+    Err(record_full(size))
+}
+
+/// Moves 1, 2, ... attributes (never `$STANDARD_INFORMATION` or the pinned
+/// first extent) to extension records until the base fits.
+fn place_moving(base: &Rec, pin: Option<u32>, ctx: &mut Placement<'_>) -> Result<Option<Placed>> {
+    let is_pinned = |a: &Attr| {
+        Some(a.ty) == pin && matches!(a.value, Value::NonResident(_)) && start_vcn(a) == 0
+    };
     let mut order: Vec<usize> = (0..base.attrs.len())
-        .filter(|&i| base.attrs.get(i).is_some_and(|a| a.ty != attr::STANDARD_INFORMATION))
+        .filter(|&i| {
+            base.attrs
+                .get(i)
+                .is_some_and(|a| a.ty != attr::STANDARD_INFORMATION && !is_pinned(a))
+        })
         .collect();
     let weight = |i: &usize| -> (u8, usize) {
         base.attrs.get(*i).map_or((0, 0), |a| {
@@ -730,30 +851,24 @@ pub fn place(mut base: Rec, ctx: &mut Placement<'_>) -> Result<Placed> {
         })
     };
     order.sort_by_key(|i| std::cmp::Reverse(weight(i)));
-    let mut last_error = None;
     for moved in 1..=order.len() {
         let chosen: Vec<usize> = order.iter().take(moved).copied().collect();
-        match try_place(&base, &chosen, ctx) {
-            Ok(Some(p)) => return Ok(p),
-            Ok(None) => {}
-            Err(e) => last_error = Some(e),
+        if let Some(p) = plan(base, &chosen, ctx)? {
+            return build(base, p, ctx).map(Some);
         }
     }
-    Err(last_error.unwrap_or(Error::NoSpace {
-        needed: size as u64,
-        free: 0,
-        what: "record full",
-    }))
+    Ok(None)
 }
 
 /// Ext-record space for attributes: record size minus header and end marker.
 fn ext_room(size: usize) -> usize {
-    size.saturating_sub(first_attr_offset(size)).saturating_sub(8)
+    size.saturating_sub(first_attr_offset(size))
+        .saturating_sub(8)
 }
 
 /// Splits one non-resident attribute so every piece encodes in `room`
 /// bytes. The first piece keeps the sizes; the rest have them 0.
-fn split_nonres(a: &Attr, room: usize) -> Result<Vec<Attr>> {
+fn split_nonres(a: &Attr, first_room: usize, room: usize) -> Result<Vec<Attr>> {
     let Value::NonResident(n) = &a.value else {
         return Ok(vec![a.clone()]);
     };
@@ -761,6 +876,7 @@ fn split_nonres(a: &Attr, room: usize) -> Result<Vec<Attr>> {
     let mut rest: &[Run] = &n.runs;
     let mut vcn = n.start_vcn;
     loop {
+        let room = if out.is_empty() { first_room } else { room };
         let header = if n.compressed.is_some() {
             NONRES_HEADER_COMPRESSED
         } else {
@@ -784,7 +900,11 @@ fn split_nonres(a: &Attr, room: usize) -> Result<Vec<Attr>> {
             allocated: if first { n.allocated } else { 0 },
             real: if first { n.real } else { 0 },
             init: if first { n.init } else { 0 },
-            compressed: if first { n.compressed } else { n.compressed.map(|_| 0) },
+            compressed: if first {
+                n.compressed
+            } else {
+                n.compressed.map(|_| 0)
+            },
             unit_shift: n.unit_shift,
             runs: now.to_vec(),
         });
@@ -816,7 +936,7 @@ fn plan(base: &Rec, chosen: &[usize], ctx: &Placement<'_>) -> Result<Option<Plan
     moved.sort_by(|a, b| compare(a, b, ctx.upcase));
     for a in moved {
         let pieces = if a.encoded_len()? > room {
-            split_nonres(a, room)?
+            split_nonres(a, room, room)?
         } else {
             vec![a.clone()]
         };
@@ -851,7 +971,9 @@ fn plan(base: &Rec, chosen: &[usize], ctx: &Placement<'_>) -> Result<Option<Plan
             crate::MAX_EXT_RECORDS as u64,
         ));
     }
-    let keep: Vec<usize> = (0..base.attrs.len()).filter(|i| !chosen.contains(i)).collect();
+    let keep: Vec<usize> = (0..base.attrs.len())
+        .filter(|i| !chosen.contains(i))
+        .collect();
     // One entry per attribute in the base and in the extensions; the list
     // does not list itself. Entry sizes do not depend on the record numbers.
     let mut list_len = 0usize;
@@ -886,17 +1008,20 @@ fn plan(base: &Rec, chosen: &[usize], ctx: &Placement<'_>) -> Result<Option<Plan
     }))
 }
 
-/// Tries moving 1, 2, ... attributes; builds the first layout that fits.
-fn try_place(base: &Rec, chosen: &[usize], ctx: &mut Placement<'_>) -> Result<Option<Placed>> {
-    let Some(plan) = plan(base, chosen, ctx)? else {
-        return Ok(None);
-    };
+/// Builds the layout `plan` chose: takes the extension records (the file's
+/// own first, then new ones), the list, and the records themselves.
+fn build(base: &Rec, plan: Plan, ctx: &mut Placement<'_>) -> Result<Placed> {
     let size = ctx.record_size;
     let base_ref = file_ref(base.number, base.seq);
+    let mut reuse = std::mem::take(&mut ctx.reuse).into_iter();
     let mut numbers = Vec::with_capacity(plan.groups.len());
     for _ in &plan.groups {
-        numbers.push((ctx.alloc_record)()?);
+        numbers.push(match reuse.next() {
+            Some(r) => r,
+            None => (ctx.alloc_record)()?,
+        });
     }
+    let freed: Vec<u64> = reuse.map(|r| r.0).collect();
     let mut out = Rec {
         attrs: plan
             .keep
@@ -910,15 +1035,19 @@ fn try_place(base: &Rec, chosen: &[usize], ctx: &mut Placement<'_>) -> Result<Op
     for (g, (n, s)) in plan.groups.into_iter().zip(numbers) {
         let mut r = Rec::new(n, s, 0);
         r.base = base_ref;
-        entries.extend(g.iter().map(|a| entry_of(a, file_ref(n, s))));
-        // Ids stay what the attributes already carry; the next id follows them.
-        r.next_id = g.iter().map(|a| a.id).max().map_or(0, |m| m.saturating_add(1));
-        r.attrs = g;
+        // Ids are unique per record: pieces that share a record get new ones.
+        for a in g {
+            r.add(a)?;
+        }
+        entries.extend(r.attrs.iter().map(|a| entry_of(a, file_ref(n, s))));
         ext_records.push(r);
     }
     entries.sort_by(|a, b| {
         a.ty.cmp(&b.ty)
-            .then_with(|| ctx.upcase.compare(a.name.iter().copied(), b.name.iter().copied()))
+            .then_with(|| {
+                ctx.upcase
+                    .compare(a.name.iter().copied(), b.name.iter().copied())
+            })
             .then(a.start_vcn.cmp(&b.start_vcn))
     });
     let list_bytes = encode_list(&entries);
@@ -989,10 +1118,11 @@ fn try_place(base: &Rec, chosen: &[usize], ctx: &mut Placement<'_>) -> Result<Op
     // valid; the list attribute got a fresh id and is not listed.
     let mut records = vec![out];
     records.extend(ext_records);
-    Ok(Some(Placed {
+    Ok(Placed {
         records,
         list: list_data,
-    }))
+        freed,
+    })
 }
 
 fn entry_of(a: &Attr, file_ref: u64) -> ListEntry {

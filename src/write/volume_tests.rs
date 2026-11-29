@@ -375,6 +375,7 @@ fn a_mirror_with_another_update_sequence_number_passes() {
 /// `Y3_N1_VHDS=<base-4k.vhd;base-64k.vhd> cargo test --lib measure_windows -- --ignored --nocapture`.
 #[test]
 #[ignore = "needs Windows-made VHDs: set Y3_N1_VHDS"]
+#[allow(clippy::print_stdout)]
 fn measure_windows_unused_records() {
     use atlas_fs_core::io::block::{BlockSource, MemSource};
     let Ok(list) = std::env::var("Y3_N1_VHDS") else {
@@ -400,7 +401,10 @@ fn measure_windows_unused_records() {
         let src = super::volume::source_of(&bm.body);
         let mut bits = vec![0u8; src.len() as usize];
         src.read_at(0, &mut bits).unwrap();
-        let bit = |n: u64| bits.get((n / 8) as usize).is_some_and(|b| b & (1 << (n % 8)) != 0);
+        let bit = |n: u64| {
+            bits.get((n / 8) as usize)
+                .is_some_and(|b| b & (1 << (n % 8)) != 0)
+        };
         let mut zero = 0u64;
         let mut file_hdr = 0u64;
         let mut seqs = std::collections::BTreeSet::new();
@@ -423,13 +427,26 @@ fn measure_windows_unused_records() {
         let b24: String = (24..40).map(|n| if bit(n) { '1' } else { '0' }).collect();
         println!(
             "{path}: cluster {} record {} records {records} bitmap bytes {} resident {resident}; free records: {zero} all zero, {file_hdr} with FILE (seq {seqs:?}, flags {flags:?}); bits 16..24 = {b16}, 24..40 = {b24}",
-            fs.geo.cluster_size, size, bits.len()
+            fs.geo.cluster_size,
+            size,
+            bits.len()
         );
         // A record the bitmap calls free at 16..24, if any, in full.
         for n in 16..24u64 {
             fs.mft.read_at(n * size, &mut buf).unwrap();
-            if n == 16 { println!("  record 16 head {:02x?} tail {:02x?}", &buf[..0x48], &buf[0x1F0..0x200]); }
-            println!("  record {n}: bit {} first 8 {:02x?} nonzero bytes {}", bit(n), &buf[..8], buf.iter().filter(|&&b| b != 0).count());
+            if n == 16 {
+                println!(
+                    "  record 16 head {:02x?} tail {:02x?}",
+                    &buf[..0x48],
+                    &buf[0x1F0..0x200]
+                );
+            }
+            println!(
+                "  record {n}: bit {} first 8 {:02x?} nonzero bytes {}",
+                bit(n),
+                &buf[..8],
+                buf.iter().filter(|&&b| b != 0).count()
+            );
         }
     }
 }
