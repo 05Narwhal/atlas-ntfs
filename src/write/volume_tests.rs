@@ -369,3 +369,67 @@ fn a_mirror_with_another_update_sequence_number_passes() {
         None
     );
 }
+
+/// Measurements on Windows-made volumes (N1, design §5.2): the form of the
+/// records the `$MFT` bitmap calls free. Reads the VHD files only. Run with
+/// `Y3_N1_VHDS=<base-4k.vhd;base-64k.vhd> cargo test --lib measure_windows -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs Windows-made VHDs: set Y3_N1_VHDS"]
+fn measure_windows_unused_records() {
+    use atlas_fs_core::io::block::{BlockSource, MemSource};
+    let Ok(list) = std::env::var("Y3_N1_VHDS") else {
+        return;
+    };
+    for path in list.split(';').filter(|p| !p.is_empty()) {
+        let file = std::fs::read(path).expect("the VHD reads");
+        // A fixed VHD is the raw disk plus a 512-byte footer; find the NTFS
+        // boot sector (OEM id at offset 3) on a sector boundary.
+        let at = (0..file.len().min(16 << 20) / 512)
+            .map(|i| i * 512)
+            .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))
+            .expect("an NTFS boot sector");
+        let fs = crate::mount(Arc::new(MemSource::new(file[at..].to_vec()))).expect("mounts");
+        let size = u64::from(fs.geo.record_size);
+        let records = fs.mft.len() / size;
+        let attrs = fs.ctx().attributes(0).unwrap();
+        let bm = attrs
+            .iter()
+            .find(|a| a.ty == crate::attr::BITMAP && a.name.is_empty())
+            .expect("$MFT:$BITMAP");
+        let resident = matches!(bm.body, crate::node::RawBody::Resident(_));
+        let src = super::volume::source_of(&bm.body);
+        let mut bits = vec![0u8; src.len() as usize];
+        src.read_at(0, &mut bits).unwrap();
+        let bit = |n: u64| bits.get((n / 8) as usize).is_some_and(|b| b & (1 << (n % 8)) != 0);
+        let mut zero = 0u64;
+        let mut file_hdr = 0u64;
+        let mut seqs = std::collections::BTreeSet::new();
+        let mut flags = std::collections::BTreeSet::new();
+        let mut buf = vec![0u8; size as usize];
+        for n in 0..records {
+            fs.mft.read_at(n * size, &mut buf).unwrap();
+            if bit(n) {
+                continue;
+            }
+            if buf.starts_with(b"FILE") {
+                file_hdr += 1;
+                seqs.insert(u16::from_le_bytes([buf[0x10], buf[0x11]]));
+                flags.insert(u16::from_le_bytes([buf[0x16], buf[0x17]]));
+            } else if buf.iter().all(|&b| b == 0) {
+                zero += 1;
+            }
+        }
+        let b16: String = (16..24).map(|n| if bit(n) { '1' } else { '0' }).collect();
+        let b24: String = (24..40).map(|n| if bit(n) { '1' } else { '0' }).collect();
+        println!(
+            "{path}: cluster {} record {} records {records} bitmap bytes {} resident {resident}; free records: {zero} all zero, {file_hdr} with FILE (seq {seqs:?}, flags {flags:?}); bits 16..24 = {b16}, 24..40 = {b24}",
+            fs.geo.cluster_size, size, bits.len()
+        );
+        // A record the bitmap calls free at 16..24, if any, in full.
+        for n in 16..24u64 {
+            fs.mft.read_at(n * size, &mut buf).unwrap();
+            if n == 16 { println!("  record 16 head {:02x?} tail {:02x?}", &buf[..0x48], &buf[0x1F0..0x200]); }
+            println!("  record {n}: bit {} first 8 {:02x?} nonzero bytes {}", bit(n), &buf[..8], buf.iter().filter(|&&b| b != 0).count());
+        }
+    }
+}

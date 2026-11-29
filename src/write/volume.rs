@@ -299,7 +299,7 @@ fn backup_boot_sector_matches(fs: &Ntfs) -> Result<()> {
     }
 }
 
-fn source_of(body: &RawBody) -> Arc<dyn BlockSource> {
+pub(super) fn source_of(body: &RawBody) -> Arc<dyn BlockSource> {
     match body {
         RawBody::Resident(v) => Arc::new(Resident(v.clone())),
         RawBody::NonResident(f) => f.clone(),
