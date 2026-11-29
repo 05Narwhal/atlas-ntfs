@@ -106,6 +106,14 @@ pub struct Node {
     pub sii_root: Option<Vec<u8>>,
     /// The `$SII` `$INDEX_ALLOCATION` (`$Secure` only).
     pub sii_alloc: Option<Arc<FileData>>,
+    /// The value of the `$SDH` `$INDEX_ROOT` (`$Secure` only).
+    pub sdh_root: Option<Vec<u8>>,
+    /// The record's own `$SECURITY_DESCRIPTOR` attribute (resident only): the
+    /// old form, which Windows' `format` still gives the root and the system
+    /// files in place of a security id.
+    pub own_security: Option<Vec<u8>>,
+    /// The `$SDH` `$INDEX_ALLOCATION` (`$Secure` only).
+    pub sdh_alloc: Option<Arc<FileData>>,
 }
 
 /// Most alternate data streams read from one file; the rest are ignored.
@@ -245,6 +253,9 @@ struct Collected {
     alloc_pieces: Vec<Piece>,
     sii_root: Option<Vec<u8>>,
     sii_pieces: Vec<Piece>,
+    sdh_root: Option<Vec<u8>>,
+    own_security: Option<Vec<u8>>,
+    sdh_pieces: Vec<Piece>,
     reparse: bool,
     reparse_value: Option<Vec<u8>>,
     named: Vec<NamedPiece>,
@@ -284,6 +295,15 @@ impl Collected {
                 }
                 (attr::INDEX_ALLOCATION, Body::NonResident(n)) if a.name_is("$SII") => {
                     self.sii_pieces.push(Piece::new(&n, a.flags));
+                }
+                (attr::SECURITY_DESCRIPTOR, Body::Resident(v)) => {
+                    self.own_security.get_or_insert_with(|| v.to_vec());
+                }
+                (attr::INDEX_ROOT, Body::Resident(v)) if a.name_is("$SDH") => {
+                    self.sdh_root.get_or_insert_with(|| v.to_vec());
+                }
+                (attr::INDEX_ALLOCATION, Body::NonResident(n)) if a.name_is("$SDH") => {
+                    self.sdh_pieces.push(Piece::new(&n, a.flags));
                 }
                 (attr::DATA, body) if self.named.len() < MAX_NAMED_PIECES => {
                     let body = match body {
@@ -562,6 +582,10 @@ impl Ctx<'_> {
             // Only `$Secure` has one; a damaged one must not hide the file.
             Err(_) => None,
         };
+        let sdh_alloc = match self.assemble(std::mem::take(&mut c.sdh_pieces), n, false) {
+            Ok(found) => found.map(|(fd, ..)| Arc::new(fd)),
+            Err(_) => None,
+        };
         let streams = self.streams(std::mem::take(&mut c.named), n);
         Ok(Node {
             number: n,
@@ -576,6 +600,9 @@ impl Ctx<'_> {
             streams,
             sii_root: c.sii_root,
             sii_alloc,
+            sdh_root: c.sdh_root,
+            own_security: c.own_security,
+            sdh_alloc,
         })
     }
 

@@ -14,6 +14,8 @@ pub const STANDARD_INFORMATION: u32 = 0x10;
 pub const ATTRIBUTE_LIST: u32 = 0x20;
 /// `$FILE_NAME`.
 pub const FILE_NAME: u32 = 0x30;
+/// `$SECURITY_DESCRIPTOR`: a descriptor stored in the record itself.
+pub const SECURITY_DESCRIPTOR: u32 = 0x50;
 /// `$VOLUME_NAME`.
 pub const VOLUME_NAME: u32 = 0x60;
 /// `$VOLUME_INFORMATION`.

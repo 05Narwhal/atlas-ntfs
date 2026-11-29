@@ -26,6 +26,13 @@ use super::node::{Data, Node};
 use atlas_fs_core::error::{Error, Location, Result};
 use atlas_fs_core::io::block::BlockSource;
 
+pub mod edit;
+mod encode;
+pub mod inherit;
+#[cfg(test)]
+mod s2_tests;
+pub mod store;
+
 const DESCRIPTOR: &str = "NTFS security descriptor";
 const ACL: &str = "NTFS access control list";
 const SECURE: &str = "NTFS $Secure";
@@ -675,6 +682,7 @@ pub struct CopyCheck {
 pub struct Secure {
     sds: Arc<dyn BlockSource>,
     sii: Tree,
+    sdh: Option<Tree>,
 }
 
 impl Secure {
@@ -693,6 +701,10 @@ impl Secure {
                 u64::from(sii.collation()),
             ));
         }
+        // `$SDH` only serves lookups by hash; a damaged one costs duplicates, not reads.
+        let sdh = node
+            .sdh_root
+            .and_then(|root| Tree::new(root, node.sdh_alloc, SECURE_RECORD).ok());
         let sds = node
             .streams
             .into_iter()
@@ -705,6 +717,7 @@ impl Secure {
                 Data::NonResident { file, .. } => file,
             },
             sii,
+            sdh,
         })
     }
 
@@ -1215,6 +1228,51 @@ mod volume_tests {
         assert!(plain.security(node(9999)).is_err());
     }
 
+    /// The old form Windows' `format` gives the root: a 48-byte
+    /// `$STANDARD_INFORMATION` and a `$SECURITY_DESCRIPTOR` attribute in the record.
+    #[test]
+    fn a_node_with_its_own_security_descriptor_attribute_reads_it_back() {
+        let mut image = sv::secured().image;
+        let valid = volume_descriptors().remove(0).1;
+        let mut damaged = valid.clone();
+        // The owner offset points far outside the descriptor.
+        damaged[4..8].copy_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
+        let hostile = vec![0xFFu8; 64];
+        let mut set = |n: usize, attr: Vec<u8>| {
+            let rec = tv::record(
+                u32::try_from(n).unwrap(),
+                1,
+                0,
+                &[tv::std_info(0x20), attr, tv::resident(0x80, "", b"x", 9)],
+            );
+            tv::put(&mut image, tv::MFT_LCN * tv::CLUSTER + n * tv::RECORD, &rec);
+        };
+        set(20, tv::resident(0x50, "", &valid, 3));
+        set(25, tv::resident(0x50, "", &damaged, 3));
+        set(19, tv::resident(0x50, "", &hostile, 3));
+        let big = tv::NonRes {
+            start_vcn: 0,
+            last_vcn: 0,
+            allocated: 1024,
+            real: u64::try_from(valid.len()).unwrap(),
+            init: u64::try_from(valid.len()).unwrap(),
+            flags: 0,
+        };
+        set(
+            24,
+            tv::nonresident(0x50, "", big, &tv::mapping_pairs(&[(1, Some(60))]), 3),
+        );
+        let fs = open(image);
+        // A valid resident descriptor is returned as it is.
+        let raw = fs.security(node(20)).unwrap().unwrap();
+        assert_eq!(&*raw, &valid[..]);
+        // A damaged or hostile one is an error, never a panic and never raw bytes.
+        assert!(fs.security(node(25)).is_err());
+        assert!(fs.security(node(19)).is_err());
+        // A non-resident one is not read: the node has no descriptor to show.
+        assert!(fs.security(node(24)).unwrap().is_none());
+    }
+
     #[test]
     fn a_security_id_without_a_secure_file_is_an_error() {
         let mut image = sv::secured().image;
@@ -1408,5 +1466,90 @@ mod windows_made {
         }
         println!("nodes {seen} (folders {dirs}), with a descriptor {with}, ids checked {checked}");
         assert!(with > 0 && checked > 0);
+    }
+
+    /// The measurement of design §7.3: what our inheritance computes for a
+    /// child against what Windows wrote for it, and that our encoder gives back
+    /// the bytes Windows wrote. Read-only.
+    #[test]
+    #[ignore = "needs a Windows-made NTFS image with folders (ATLAS_NTFS_WINDOWS_IMAGE)"]
+    #[allow(clippy::print_stdout)]
+    fn inheritance_matches_what_windows_wrote() {
+        use crate::security::inherit::inherit;
+        let Some(path) = std::env::var_os("ATLAS_NTFS_WINDOWS_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let at = (0..bytes.len() / 512)
+            .map(|s| s * 512)
+            .find(|&o| bytes.get(o + 3..o + 11) == Some(b"NTFS    ".as_slice()))
+            .expect("no NTFS boot sector");
+        let fs = mount(Arc::new(MemSource::new(bytes[at..].to_vec()))).unwrap();
+        let root_raw = fs
+            .security(fs.root())
+            .unwrap()
+            .expect("root has a descriptor");
+        let root = Descriptor::parse(&root_raw).unwrap();
+        assert_eq!(
+            root.to_bytes().unwrap(),
+            root_raw.to_vec(),
+            "root round trip"
+        );
+        let (mut compared, mut matched, mut round, mut skipped) = (0, 0, 0, 0);
+        let mut queue = vec![(fs.root(), root, String::new())];
+        while let Some((dir, parent, path)) = queue.pop() {
+            let mut stream = fs.read_dir(dir).unwrap();
+            let mut batch = DirBatch::new();
+            loop {
+                batch.clear();
+                let progress = stream.next_batch(&mut batch, 256).unwrap();
+                for e in batch.iter() {
+                    let Some(raw) = fs.security(e.node).unwrap() else {
+                        continue;
+                    };
+                    let d = Descriptor::parse(&raw).unwrap();
+                    let again = d.to_bytes().unwrap();
+                    if again == raw.to_vec() {
+                        round += 1;
+                    } else {
+                        println!("ROUND TRIP DIFFERS {path}/{}", e.name);
+                    }
+                    let folder = e.is_browsable();
+                    // The inherited part of the DACL (explicit entries come first).
+                    let inherited_of = |d: &Descriptor| -> Vec<Ace> {
+                        d.dacl
+                            .acl()
+                            .map(|a| a.aces.iter().filter(|x| x.inherited()).cloned().collect())
+                            .unwrap_or_default()
+                    };
+                    let want = inherited_of(&d);
+                    if !want.is_empty() {
+                        compared += 1;
+                        let got = inherit(&parent, folder)
+                            .map(|o| inherited_of(&o))
+                            .unwrap_or_default();
+                        if got == want {
+                            matched += 1;
+                        } else {
+                            println!("MISMATCH {path}/{} (folder {folder})", e.name);
+                            println!("  windows: {want:?}");
+                            println!("  ours:    {got:?}");
+                        }
+                    } else {
+                        skipped += 1;
+                    }
+                    if folder {
+                        queue.push((e.node, d, format!("{path}/{}", e.name)));
+                    }
+                }
+                if matches!(progress, DirProgress::Done) {
+                    break;
+                }
+            }
+        }
+        println!(
+            "round trips {round}; inherited children compared {compared}, matched {matched}, other {skipped}"
+        );
+        assert_eq!(compared, matched, "inheritance differs from Windows");
     }
 }

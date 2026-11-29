@@ -667,7 +667,15 @@ impl FileSystem for Ntfs {
         let n = self.ctx().load(node.0)?;
         // A volume older than NTFS 3.0 keeps no descriptors; id 0 is none.
         let Some(id) = n.std.and_then(|s| s.security_id).filter(|&id| id != 0) else {
-            return Ok(None);
+            // Windows' `format` gives the root and the system files the old
+            // form: a `$SECURITY_DESCRIPTOR` attribute in the record itself.
+            return match n.own_security {
+                Some(raw) if raw.len() <= security::MAX_DESCRIPTOR => {
+                    security::Descriptor::parse(&raw)?;
+                    Ok(Some(Arc::from(raw)))
+                }
+                _ => Ok(None),
+            };
         };
         if let Some(found) = self
             .secure
