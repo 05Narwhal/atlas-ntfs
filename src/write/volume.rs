@@ -46,8 +46,12 @@ const MAX_RUNS_CHECKED: usize = 1 << 20;
 const MAX_MFT_BITMAP: u64 = 16 << 20;
 /// Most MFT records the "marked free but in use" check reads.
 const MAX_RECORD_PROBES: u64 = 1 << 16;
-/// Most records of `$MFTMirr` compared.
-const MAX_MIRROR_RECORDS: u64 = 16;
+/// Records of `$MFTMirr` compared: the four the writer keeps in step
+/// (`$MFT`, `$MFTMirr`, `$LogFile`, `$Volume`). A volume whose mirror is
+/// larger leaves the rest to Windows, as the writer does.
+const MAX_MIRROR_RECORDS: u64 = 4;
+/// Bytes of `$MFT` read at once by the "marked free but in use" check.
+const MFT_PIECE: u64 = 1 << 20;
 
 const DIRTY: &str = "Windows marked this volume as needing a check: run chkdsk on Windows first";
 const NOT_SHUT_DOWN: &str =
@@ -271,6 +275,13 @@ fn mirror_matches(fs: &Ntfs) -> Result<()> {
         let loc = Location::Object(n);
         for buf in [&mut original, &mut copy] {
             damaged(record::apply_fixups(buf, 0, "NTFS $MFTMirr", loc), MIRROR)?;
+            // The update sequence number is a property of each copy's last
+            // write, not of the record's content: leave it out of the
+            // comparison. (apply_fixups checked the array offset.)
+            let array = usize::from(le::u16_at(buf, 4)?);
+            if let Some(usn) = buf.get_mut(array..array.saturating_add(2)) {
+                usn.fill(0);
+            }
         }
         if original != copy {
             return Err(refuse(MIRROR));
@@ -349,29 +360,53 @@ fn mft_bitmap_covers_used_records(fs: &Ntfs) -> Result<()> {
     source.read_at(0, &mut bits)?;
     let size = u64::from(fs.geo.record_size);
     let records = fs.mft.len().checked_div(size).unwrap_or(0);
-    let mut probes = 0u64;
-    let mut head = [0u8; 0x18];
-    for n in 0..records {
+    let is_free = |n: u64| {
         let byte = usize::try_from(n / 8)
             .ok()
             .and_then(|i| bits.get(i))
             .copied()
             .unwrap_or(0);
-        if byte & (1u8 << (n % 8)) != 0 {
-            continue;
+        byte & (1u8 << (n % 8)) == 0
+    };
+    // Whole pieces of `$MFT` are read in order, and only the pieces that
+    // hold a record the bitmap calls free: sequential reads, no per-record
+    // seeks. At most MAX_RECORD_PROBES free records are looked at.
+    let per_piece = MFT_PIECE.checked_div(size).unwrap_or(1).max(1);
+    let mut piece = vec![0u8; le::to_usize(per_piece.saturating_mul(size), "NTFS $MFT", "piece")?];
+    let mut probes = 0u64;
+    let mut first = 0u64;
+    while first < records {
+        let last = first.saturating_add(per_piece).min(records);
+        let free: Vec<u64> = (first..last).filter(|&n| is_free(n)).collect();
+        if !free.is_empty() {
+            let take = le::to_usize(
+                last.saturating_sub(first).saturating_mul(size),
+                "NTFS $MFT",
+                "piece",
+            )?;
+            let Some(dst) = piece.get_mut(..take) else {
+                break;
+            };
+            fs.mft.read_at(first.saturating_mul(size), dst)?;
+            for n in free {
+                probes = probes.saturating_add(1);
+                if probes > MAX_RECORD_PROBES {
+                    return Ok(());
+                }
+                let at = le::to_usize(
+                    n.saturating_sub(first).saturating_mul(size),
+                    "NTFS $MFT",
+                    "record",
+                )?;
+                // `FILE` and the in-use flag (offset 0x16); both sit in the
+                // first stride, which the fixups never touch.
+                let head = le::bytes(dst, at, 0x18)?;
+                if head.starts_with(b"FILE") && le::u16_at(head, 0x16)? & IN_USE != 0 {
+                    return Err(refuse(FREE_MAP));
+                }
+            }
         }
-        probes = probes.saturating_add(1);
-        if probes > MAX_RECORD_PROBES {
-            break;
-        }
-        let at = n.saturating_mul(size);
-        fs.mft.read_at(at, &mut head)?;
-        // `FILE` and the in-use flag (offset 0x16); both sit in the first
-        // stride, which the fixups never touch.
-        let used = head.starts_with(b"FILE") && le::u16_at(&head, 0x16)? & IN_USE != 0;
-        if used {
-            return Err(refuse(FREE_MAP));
-        }
+        first = last;
     }
     Ok(())
 }

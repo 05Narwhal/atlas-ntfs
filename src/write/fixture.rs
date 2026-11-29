@@ -61,6 +61,8 @@ pub(crate) struct Fixture {
     pub clear_records: Vec<usize>,
     /// Flip a byte of `$MFTMirr` record 1.
     pub mirror_differs: bool,
+    /// Give `$MFTMirr` record 1 another update sequence number (same content).
+    pub mirror_usn_differs: bool,
     /// Zero the backup boot sector instead of copying the boot sector.
     pub backup_blank: bool,
     /// Leave the backup boot sector out of the image.
@@ -89,6 +91,7 @@ impl Default for Fixture {
             clear_clusters: Vec::new(),
             clear_records: Vec::new(),
             mirror_differs: false,
+            mirror_usn_differs: false,
             backup_blank: false,
             no_backup: false,
         }
@@ -309,6 +312,12 @@ impl Fixture {
         // `$MFTMirr`: records 0 to 3.
         let mirror = img[MFT_AT..MFT_AT + 4 * CLUSTER].to_vec();
         put(&mut img, 32 * CLUSTER, &mirror);
+        if self.mirror_usn_differs {
+            let rec = 32 * CLUSTER + CLUSTER;
+            for at in [0x30, 510, 1022] {
+                put(&mut img, rec + at, &0x9999u16.to_le_bytes());
+            }
+        }
         if self.mirror_differs {
             // Inside record 1's `$STANDARD_INFORMATION` time, clear of the
             // fixup bytes.

@@ -357,3 +357,15 @@ fn mkntfs_images_pass_the_preflight() {
             .unwrap_or_else(|e| panic!("{path}: {e}"));
     }
 }
+
+#[test]
+fn a_mirror_with_another_update_sequence_number_passes() {
+    // Same content, different USN: what two writes at different times leave.
+    assert_eq!(
+        verdict(&Fixture {
+            mirror_usn_differs: true,
+            ..Fixture::default()
+        }),
+        None
+    );
+}
