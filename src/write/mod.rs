@@ -8,6 +8,8 @@
 //! they use ([`logfile`]). Nothing here writes a byte.
 
 pub mod logfile;
+pub mod record;
+pub mod runs;
 pub mod volume;
 
 #[cfg(test)]
