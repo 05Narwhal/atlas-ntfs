@@ -11,8 +11,10 @@ pub mod alloc;
 pub mod index;
 pub mod logfile;
 pub mod mft;
+pub mod names;
 pub mod record;
 pub mod runs;
+pub mod stream;
 pub mod volume;
 
 #[cfg(test)]
