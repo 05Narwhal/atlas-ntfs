@@ -7,6 +7,7 @@
 //! refusals of a volume Disk Atlas will not write) and the `$LogFile` reader
 //! they use ([`logfile`]). Nothing here writes a byte.
 
+pub mod alloc;
 pub mod logfile;
 pub mod record;
 pub mod runs;
