@@ -22,6 +22,7 @@
 //! record's own header. New records of a grown `$MFT` are written all zero.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::alloc::{Bits, ClusterMap};
 use super::record::{self, Attr, NonRes, Placed, Placement, Rec, Value, align8, next_sequence};
@@ -30,6 +31,7 @@ use crate::le;
 use crate::runs::Run;
 use crate::upcase::Upcase;
 use atlas_fs_core::error::{Error, Location, Result};
+use atlas_fs_core::io::block::BlockSource;
 
 const STRUCTURE: &str = "NTFS $MFT";
 
@@ -57,15 +59,17 @@ pub struct RecordMap {
 }
 
 impl RecordMap {
-    /// The map of a `$MFT` of `records` records.
-    pub fn new(bits: Bits, records: u64) -> Self {
-        Self {
-            bits,
+    /// The map of a `$MFT` of `records` records, from the bitmap in `source`.
+    /// Only `records` bits count, however many bytes the bitmap has (Windows'
+    /// holds more than it needs); the bytes beyond are kept as they are.
+    pub fn new(source: Arc<dyn BlockSource>, records: u64) -> Result<Self> {
+        Ok(Self {
+            bits: Bits::new(source, records)?,
             records,
             hint: FIRST_FILE,
             taken: Vec::new(),
             withheld: Vec::new(),
-        }
+        })
     }
 
     /// Records `$MFT` holds.
@@ -412,8 +416,38 @@ fn grow_inner(
         alloc_clusters: &mut alloc_clusters,
     };
     let placed = record::place(rec0, &mut ctx)?;
+    // The reader finds extension records through the VCN 0 extent only: every
+    // one of them must lie inside it.
+    let covered = placed
+        .records
+        .first()
+        .and_then(|b| {
+            b.attrs.iter().find_map(|a| match &a.value {
+                Value::NonResident(n)
+                    if a.ty == attr::DATA && a.name.is_empty() && n.start_vcn == 0 =>
+                {
+                    Some(clusters_of(&n.runs).saturating_mul(cs))
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or(0);
+    if placed
+        .records
+        .iter()
+        .skip(1)
+        .any(|r| r.number.saturating_add(1).saturating_mul(rs) > covered)
+    {
+        return Err(Error::NoSpace {
+            needed: 1,
+            free: 0,
+            what: "MFT full",
+        });
+    }
     // 4. Memory: the bitmap now spans the new records.
     records.bits.grow(new_bytes, new_records)?;
+    // Whatever bytes sat past the old count, the new records are free.
+    records.bits.set_range(old_records, new_records, false)?;
     records.records = new_records;
     let bitmap_write = if rewrite {
         records.bits.mark_all_dirty()?;

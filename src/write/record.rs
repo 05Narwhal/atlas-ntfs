@@ -819,7 +819,21 @@ pub fn place(mut base: Rec, ctx: &mut Placement<'_>) -> Result<Placed> {
     while room0 >= MIN_PINNED_ROOM {
         let mut cand = base.clone();
         let a = cand.attrs.remove(at);
-        cand.attrs.extend(split_nonres(&a, room0, ext_room(size))?);
+        let mut pieces = split_nonres(&a, room0, ext_room(size))?;
+        // Every piece but the first gets its own id (the first keeps the original).
+        let mut next = cand
+            .attrs
+            .iter()
+            .map(|x| x.id)
+            .max()
+            .map_or(0, |m| m.saturating_add(1))
+            .max(cand.next_id);
+        for p in pieces.iter_mut().skip(1) {
+            p.id = next;
+            next = next.saturating_add(1);
+        }
+        cand.next_id = next;
+        cand.attrs.extend(pieces);
         cand.sort(ctx.upcase);
         if let Some(p) = place_moving(&cand, ctx.pin_first_extent, ctx)? {
             return Ok(p);

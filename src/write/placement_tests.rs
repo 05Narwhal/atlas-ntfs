@@ -311,8 +311,12 @@ fn a_big_list_is_non_resident_and_its_runs_come_from_the_allocator() {
     assert_eq!(list.bytes.len() % CLUSTER, 0);
     let la = p.records[0].find(ATTRIBUTE_LIST, &[]).unwrap();
     assert!(matches!(la.value, Value::NonResident(_)));
-    let parsed: Vec<ListEntry> = parse_list(&list.bytes[..list.bytes.len()]).unwrap_or_default();
-    assert!(parsed.len() >= 60 || parsed.is_empty());
+    let Value::NonResident(n) = &la.value else {
+        panic!()
+    };
+    let parsed: Vec<ListEntry> =
+        parse_list(&list.bytes[..usize::try_from(n.real).unwrap()]).unwrap();
+    assert_eq!(parsed.len(), 61, "60 streams and the standard information");
     assert!(p.records.len() > 3);
 }
 
@@ -402,10 +406,7 @@ fn a_failed_placement_can_be_rolled_back_to_the_state_before_it() {
         Bits::new(Arc::new(MemSource::new(vec![0u8; 64])), 512).unwrap(),
         512,
     );
-    let mut rm = RecordMap::new(
-        Bits::new(Arc::new(MemSource::new(vec![0xFFu8, 0xFF, 0xFF, 0])), 32).unwrap(),
-        32,
-    );
+    let mut rm = map_of(vec![0xFFu8, 0xFF, 0xFF, 0], 32);
     let before_c = (0..512).map(|i| cm.is_used(i).unwrap()).collect::<Vec<_>>();
     let before_r = (0..32).map(|i| rm.is_used(i).unwrap()).collect::<Vec<_>>();
     let (mc, mr) = (cm.mark(), rm.mark());
@@ -502,10 +503,7 @@ fn hostile_records_and_attributes_are_errors_not_panics() {
 // ---- the record map ----
 
 fn map_of(bits: Vec<u8>, records: u64) -> RecordMap {
-    RecordMap::new(
-        Bits::new(Arc::new(MemSource::new(bits)), records).unwrap(),
-        records,
-    )
+    RecordMap::new(Arc::new(MemSource::new(bits)), records).unwrap()
 }
 
 #[test]
@@ -587,7 +585,7 @@ fn growth_state(fs: &Ntfs) -> (Rec, ClusterMap, RecordMap) {
     let bm = attrs.iter().find(|a| a.ty == attr::BITMAP).unwrap();
     let src = super::volume::source_of(&bm.body);
     let records = fs.mft.len() / SIZE as u64;
-    let rm = RecordMap::new(Bits::new(src.clone(), src.len() * 8).unwrap(), records);
+    let rm = RecordMap::new(src, records).unwrap();
     (rec0, clusters, rm)
 }
 
@@ -654,23 +652,22 @@ fn growing_mft_adds_records_clusters_and_a_non_resident_bitmap() {
 }
 
 #[test]
-fn a_run_list_that_outgrows_record_0_continues_in_the_extension_slots() {
-    let img = Fixture::default().build();
-    let fs = mount(Arc::new(MemSource::new(img))).unwrap();
-    let (mut rec0, mut clusters, mut records) = growth_state(&fs);
-    // Pretend `$MFT` is badly fragmented: 200 one-cluster runs (the real
-    // clusters are not read here; only the layout is judged).
-    for a in rec0.attrs.iter_mut().filter(|a| a.ty == DATA) {
-        if let Value::NonResident(n) = &mut a.value {
-            n.runs = scattered(28, 100);
-        }
-    }
+fn a_run_list_that_outgrows_record_0_splits_and_keeps_the_first_extent_in_it() {
+    // 300 records in 300 one-cluster runs: `$DATA` itself must split.
+    let mut rec0 = base_rec(0);
+    rec0.add(Attr::resident(attr::BITMAP, "", vec![0xFFu8; 40]))
+        .unwrap();
+    rec0.add(Attr::non_resident(
+        DATA,
+        "",
+        NonRes::new(scattered(300, 1000), 300 * 1024, 300 * 1024, 300 * 1024),
+    ))
+    .unwrap();
+    let mut clusters = ClusterMap::new(Bits::empty(2048, 8192).unwrap(), 8192);
+    let mut bytes = vec![0xFFu8; 40];
+    bytes[2] = 0;
+    let mut records = map_of(bytes, 300);
     let upcase = up();
-    let mut slots: Vec<u64> = Vec::new();
-    let mut header = |n: u64| {
-        slots.push(n);
-        Ok((false, 0u16))
-    };
     let g = mft::grow(
         rec0,
         GrowParams {
@@ -681,21 +678,36 @@ fn a_run_list_that_outgrows_record_0_continues_in_the_extension_slots() {
         },
         &mut clusters,
         &mut records,
-        &mut header,
+        &mut |_n| Ok((false, 0)),
     )
     .unwrap();
     let base = &g.placed.records[0];
     assert!(base.fits(SIZE).unwrap());
-    // Whatever moved out landed in 16 to 23, and the VCN 0 extent stayed.
+    assert!(
+        g.placed.records.len() > 1,
+        "the run list needed an extension record"
+    );
     for r in &g.placed.records[1..] {
         assert!((16..24).contains(&r.number), "{}", r.number);
+        assert!(r.fits(SIZE).unwrap());
     }
-    assert!(
-        base.attrs
-            .iter()
-            .any(|a| a.ty == DATA && matches!(&a.value, Value::NonResident(n) if n.start_vcn == 0))
-    );
-    let clusters_total: u64 = g
+    let first = base
+        .attrs
+        .iter()
+        .find_map(|a| match &a.value {
+            Value::NonResident(n) if a.ty == DATA && n.start_vcn == 0 => Some(n.clone()),
+            _ => None,
+        })
+        .expect("the VCN 0 extent is in record 0");
+    assert_eq!(first.real, 364 * 1024);
+    // Unique ids in every record, and all 364 clusters accounted for.
+    for r in &g.placed.records {
+        let mut ids: Vec<u16> = r.attrs.iter().map(|a| a.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), r.attrs.len(), "record {}", r.number);
+    }
+    let total: u64 = g
         .placed
         .records
         .iter()
@@ -706,9 +718,95 @@ fn a_run_list_that_outgrows_record_0_continues_in_the_extension_slots() {
             _ => 0,
         })
         .sum();
-    assert_eq!(clusters_total, 92);
+    assert_eq!(total, 364);
 }
 
+#[test]
+fn extension_records_in_the_slots_are_read_back_through_the_bootstrap_extent() {
+    let img = Fixture::default().build();
+    let fs = mount(Arc::new(MemSource::new(img.clone()))).unwrap();
+    let (mut rec0, mut clusters, mut records) = growth_state(&fs);
+    // Two big streams make record 0 overflow into slots 16 and up.
+    rec0.add(stream("x", 400, 0x11)).unwrap();
+    rec0.add(stream("y", 400, 0x22)).unwrap();
+    let upcase = up();
+    let g = mft::grow(
+        rec0,
+        GrowParams {
+            record_size: SIZE,
+            cluster_size: CLUSTER as u64,
+            upcase: &upcase,
+            reuse: Vec::new(),
+        },
+        &mut clusters,
+        &mut records,
+        &mut |_n| Ok((false, 0)),
+    )
+    .unwrap();
+    assert!(g.placed.records.len() > 1);
+    let mut img2 = img.clone();
+    for r in &g.placed.records {
+        assert!(r.number < 28 || r.number == 0);
+        let at = MFT_AT + r.number as usize * SIZE;
+        img2[at..at + SIZE].copy_from_slice(&r.encode(SIZE).unwrap());
+    }
+    let runs = g.bitmap_runs.clone().expect("the bitmap moved");
+    let bm_at = runs[0].lcn.unwrap() as usize * CLUSTER;
+    let bytes = &g.bitmap_write[0].1;
+    img2[bm_at..bm_at + bytes.len()].copy_from_slice(bytes);
+    let fs2 = mount(Arc::new(MemSource::new(img2))).unwrap();
+    assert_eq!(fs2.mft.len(), 92 * 1024);
+    let got = fs2.ctx().attributes(0).unwrap();
+    for (name, fill) in [("x", 0x11u8), ("y", 0x22u8)] {
+        let want: Vec<u8> = name.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let a = got
+            .iter()
+            .find(|a| a.ty == DATA && a.name == want)
+            .unwrap_or_else(|| panic!("stream {name} is reachable through the list"));
+        assert!(matches!(&a.body, RawBody::Resident(v) if *v == vec![fill; 400]));
+    }
+}
+
+#[test]
+fn a_bitmap_with_more_bytes_than_records_keeps_its_extra_bytes_and_frees_the_new_records() {
+    // Windows' 4 KiB volume: 4104 bytes of bitmap for 256 records. Here 28
+    // records, the rest of the bytes full of junk that must not leak in.
+    let img = Fixture::default().build();
+    let fs = mount(Arc::new(MemSource::new(img))).unwrap();
+    let (rec0, mut clusters, _) = growth_state(&fs);
+    let mut bytes = vec![0xFFu8; 4104];
+    bytes[..4].copy_from_slice(&[0xFF, 0x0F, 0x00, 0x01]);
+    let mut records = map_of(bytes, 28);
+    let upcase = up();
+    let g = mft::grow(
+        rec0,
+        GrowParams {
+            record_size: SIZE,
+            cluster_size: CLUSTER as u64,
+            upcase: &upcase,
+            reuse: Vec::new(),
+        },
+        &mut clusters,
+        &mut records,
+        &mut |_n| Ok((false, 0)),
+    )
+    .unwrap();
+    assert_eq!(records.records(), 92);
+    for n in 28..92 {
+        assert!(!records.is_used(n).unwrap(), "record {n}");
+    }
+    let out = &g.bitmap_write[0].1;
+    assert_eq!(out.len(), 4104);
+    assert_eq!(&out[..4], &[0xFF, 0x0F, 0x00, 0x01]);
+    assert_eq!(&out[4..11], &[0u8; 7]);
+    assert_eq!(
+        out[11], 0xF0,
+        "the bits past the new count are as they were"
+    );
+    assert_eq!(out[12], 0xFF);
+    // And a growth again from 92 to 156 on the same map.
+    assert!(records.has_free().unwrap());
+}
 #[test]
 fn a_growth_that_fails_leaves_nothing_allocated() {
     let img = Fixture::default().build();
