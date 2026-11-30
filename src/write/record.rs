@@ -908,7 +908,10 @@ fn split_nonres(a: &Attr, first_room: usize, room: usize) -> Result<Vec<Attr>> {
         };
         let runs_off = align8(header.saturating_add(a.name_bytes()));
         let max_pairs = room.saturating_sub(runs_off);
-        let take = crate::write::runs::fit(rest, max_pairs)?;
+        let mut take = crate::write::runs::fit(rest, max_pairs)?;
+        if take < rest.len() && n.compressed.is_some() && n.unit_shift > 0 {
+            take = unit_aligned(rest, take, vcn, n.unit_shift);
+        }
         if take == 0 && !rest.is_empty() {
             return Err(Error::NoSpace {
                 needed: runs_off as u64,
@@ -939,6 +942,24 @@ fn split_nonres(a: &Attr, first_room: usize, room: usize) -> Result<Vec<Attr>> {
         vcn = vcn.saturating_add(now.iter().fold(0u64, |s, r| s.saturating_add(r.len)));
         rest = later;
     }
+}
+
+/// Of the first `take` runs (which start at `vcn`), the most that end on a
+/// compression unit boundary, so that no extent starts inside a unit (Windows
+/// is not known to accept that). `take` itself when no such cut exists.
+fn unit_aligned(runs: &[Run], take: usize, vcn: u64, unit_shift: u8) -> usize {
+    let mask = 1u64
+        .checked_shl(u32::from(unit_shift))
+        .map_or(0, |u| u.saturating_sub(1));
+    let mut at = vcn;
+    let mut best = 0usize;
+    for (i, r) in runs.iter().take(take).enumerate() {
+        at = at.saturating_add(r.len);
+        if at & mask == 0 {
+            best = i.saturating_add(1);
+        }
+    }
+    if best == 0 { take } else { best }
 }
 
 /// The result of one trial: which attributes stay, the extension groups and
@@ -1179,5 +1200,57 @@ mod tests {
         assert_eq!(next_sequence(7), 8);
         assert_eq!(file_ref(5, 3) >> 48, 3);
         assert_eq!(file_ref(5, 3) & REF_MASK, 5);
+    }
+
+    #[test]
+    fn a_compressed_attribute_is_cut_only_at_unit_boundaries() {
+        // 300 units: packed (1 to 15 clusters) then a hole, with LCNs that
+        // do not touch, plus a few multi-unit holes.
+        let mut runs = Vec::new();
+        let mut vcn = 0u64;
+        let mut lcn = 1000u64;
+        for u in 0..300u64 {
+            let k = 1 + u % 15;
+            runs.push(Run {
+                vcn,
+                len: k,
+                lcn: Some(lcn),
+            });
+            lcn += k + 7;
+            let tail = if u % 40 == 39 { 16 - k + 32 } else { 16 - k };
+            if u % 40 == 39 {
+                vcn += 32;
+            }
+            runs.push(Run {
+                vcn: vcn + k,
+                len: tail,
+                lcn: None,
+            });
+            vcn += 16;
+        }
+        // The multi-unit holes above added 32 clusters each time; shift the
+        // later VCNs accordingly.
+        let mut at = 0u64;
+        for r in &mut runs {
+            r.vcn = at;
+            at += r.len;
+        }
+        assert_eq!(at % 16, 0);
+        let mut body = NonRes::new(runs.clone(), at * 1024, 100, 100);
+        body.compressed = Some(1);
+        body.unit_shift = 4;
+        let mut a = Attr::non_resident(attr::DATA, "", body);
+        a.flags = FLAG_COMPRESSED;
+        let pieces = split_nonres(&a, 200, 300).unwrap();
+        assert!(pieces.len() > 3);
+        let mut joined = Vec::new();
+        for p in &pieces {
+            let Value::NonResident(n) = &p.value else {
+                panic!()
+            };
+            assert_eq!(n.start_vcn % 16, 0, "an extent starts inside a unit");
+            joined.extend(n.runs.iter().cloned());
+        }
+        assert_eq!(joined, runs);
     }
 }

@@ -12,7 +12,7 @@ use super::engine_tests::opts;
 use super::record::{NonRes, Rec, Value};
 use crate::attr;
 use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes, Stream};
-use atlas_fs_core::io::block::{MemSource, MemTarget};
+use atlas_fs_core::io::block::{BlockSource, MemSource, MemTarget};
 
 fn partition(path: &str) -> Vec<u8> {
     let file = std::fs::read(path).expect("the VHD reads");
@@ -110,5 +110,78 @@ fn windows_compressed_header_equals_ours() {
         w.close().unwrap();
         let after = crate::check::check(Arc::new(MemSource::new(t.snapshot())));
         println!("after our writes: {:?}", after.problems);
+    }
+}
+
+/// Throughput of a compressed copy into a copy of a Windows-made 4 KiB-cluster
+/// volume held in memory (the bar of design §6.4 is 200 MB/s on typical files);
+/// `Y3_N5_SPEED=<base-4k.vhd> cargo test --release --lib compressed_copy_speed
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement: set Y3_N5_SPEED to a 4 KiB-cluster VHD"]
+#[allow(clippy::print_stdout)]
+fn compressed_copy_speed() {
+    let Ok(path) = std::env::var("Y3_N5_SPEED") else {
+        return;
+    };
+    let words: Vec<Vec<u8>> = {
+        let mut s = 12345u64;
+        let mut r = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        (0..2000)
+            .map(|_| {
+                (0..(2 + r() % 9))
+                    .map(|_| b'a' + (r() % 26) as u8)
+                    .collect()
+            })
+            .collect()
+    };
+    let mut s = 99u64;
+    let mut r = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let mb = 40usize;
+    let mut text = Vec::new();
+    while text.len() < mb << 20 {
+        text.extend_from_slice(&words[(r() % 2000) as usize]);
+        text.push(b' ');
+    }
+    text.truncate(mb << 20);
+    let noise: Vec<u8> = (0..(mb << 20)).map(|_| r() as u8).collect();
+    for (name, data, compress) in [
+        ("text, compressed", &text, true),
+        ("random, compressed", &noise, true),
+        ("text, plain", &text, false),
+    ] {
+        let t = Arc::new(MemTarget::new(partition(&path)));
+        let w = mount_writable(t, opts()).expect("mounts writable");
+        let spec = atlas_fs_core::fs::NewFile {
+            len: data.len() as u64,
+            compress: Some(compress),
+            ..atlas_fs_core::fs::NewFile::default()
+        };
+        let start = std::time::Instant::now();
+        let n = w
+            .create_file_with(w.root(), "speed.bin", &mut &data[..], &spec, &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let secs = start.elapsed().as_secs_f64();
+        let src = w.open(n, Stream::Data).unwrap();
+        let mut back = vec![0u8; data.len()];
+        src.read_at(0, &mut back).unwrap();
+        assert!(&back == data);
+        println!(
+            "{name}: {:.0} MB/s ({} threads available)",
+            data.len() as f64 / secs / 1e6,
+            std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+        );
     }
 }
