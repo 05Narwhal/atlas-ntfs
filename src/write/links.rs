@@ -81,7 +81,7 @@ pub fn named_streams(rec: &Rec) -> impl Iterator<Item = &Attr> {
 
 // ------------------------------------------------------------- hard links
 
-fn file_name_attr(value: &NameValue) -> Attr {
+pub(crate) fn file_name_attr(value: &NameValue) -> Attr {
     Attr {
         ty: FILE_NAME,
         name: Vec::new(),

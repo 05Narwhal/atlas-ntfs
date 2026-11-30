@@ -70,6 +70,8 @@ pub(crate) struct Fixture {
     /// Fill the backup boot sector with this byte (BitLocker fills it with
     /// `0x57`).
     pub backup_fill: Option<u8>,
+    /// `$MFT:$BITMAP` in its own cluster (the layout Windows writes).
+    pub nonres_mft_bitmap: bool,
 }
 
 pub(crate) fn clean_log() -> Vec<u8> {
@@ -98,6 +100,7 @@ impl Default for Fixture {
             backup_blank: false,
             no_backup: false,
             backup_fill: None,
+            nonres_mft_bitmap: false,
         }
     }
 }
@@ -181,7 +184,8 @@ impl Fixture {
             }
         }
         // $Bitmap: clusters 0 to 185 in use.
-        for c in 0..=185usize {
+        let last_used = if self.nonres_mft_bitmap { 186 } else { 185 };
+        for c in 0..=last_used {
             img[36 * CLUSTER + c / 8] |= 1 << (c % 8);
         }
         for &c in &self.clear_clusters {
@@ -201,6 +205,7 @@ impl Fixture {
             }
         }
 
+        put(&mut img, 186 * CLUSTER, &mft_bits);
         let mut records: Vec<Option<Vec<u8>>> = vec![None; MFT_RECORDS];
         let plain = |n: u32, attrs: &[Vec<u8>]| Some(record(n, 1, 0, attrs));
         records[0] = plain(
@@ -213,7 +218,17 @@ impl Fixture {
                     u64::try_from(MFT_RECORDS * CLUSTER).unwrap(),
                     2,
                 ),
-                resident(0xB0, "", &mft_bits, 3),
+                if self.nonres_mft_bitmap {
+                    nonresident(
+                        0xB0,
+                        "",
+                        run_header(1, 4),
+                        &mapping_pairs(&[(1, Some(186))]),
+                        3,
+                    )
+                } else {
+                    resident(0xB0, "", &mft_bits, 3)
+                },
             ],
         );
         records[1] = plain(1, &[std_info(0x6), data(4, 32, 4096, 2)]);

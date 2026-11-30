@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! Growing `$MFT` when the free records run low (design §5.2). A growth is
+//! its own small commit, done before the operation that needs the records
+//! starts: the new clusters' bits, the zeroed new records, record 0's
+//! extension records, then record 0 and its mirror copy.
+
+use std::sync::RwLock;
+
+use super::engine::Vol;
+use super::mft::{self, GrowParams};
+use super::record::{Rec, Value};
+use super::stream::{self, refuse};
+use crate::attr;
+use crate::runs::Run;
+use crate::{Ntfs, mount};
+use atlas_fs_core::error::Result;
+
+/// Records an operation may need beyond the one it creates: extension
+/// records of the files it changes.
+pub(crate) const FREE_RECORDS_WANTED: u64 = 8;
+
+/// All runs of the unnamed attribute `ty` over the records, in VCN order.
+fn runs_of(recs: &[Rec], ty: u32) -> Vec<Run> {
+    let mut ex: Vec<(u64, &Vec<Run>)> = recs
+        .iter()
+        .flat_map(|r| r.attrs.iter())
+        .filter(|a| a.ty == ty && a.name.is_empty())
+        .filter_map(|a| match &a.value {
+            Value::NonResident(n) => Some((n.start_vcn, &n.runs)),
+            Value::Resident { .. } => None,
+        })
+        .collect();
+    ex.sort_by_key(|(v, _)| *v);
+    ex.into_iter()
+        .flat_map(|(_, r)| r.iter().cloned())
+        .collect()
+}
+
+impl Vol {
+    /// Grows `$MFT` when fewer than [`FREE_RECORDS_WANTED`] records are free.
+    pub(crate) fn ensure_free_records(&mut self, reader: &RwLock<Ntfs>) -> Result<()> {
+        if self.records.has_free_n(FREE_RECORDS_WANTED)? {
+            return Ok(());
+        }
+        let l = self.load_file(0)?;
+        let target = self.target.clone();
+        let mruns = self.mft_runs.clone();
+        let (rs, cs) = (self.rs, self.cs);
+        let mut header = |n: u64| -> Result<(bool, u16)> {
+            let mut b = [0u8; 0x18];
+            stream::read(&*target, &mruns, cs, n.saturating_mul(rs as u64), &mut b)?;
+            let flags = u16::from_le_bytes([b[0x16], b[0x17]]);
+            Ok((flags & 1 != 0, u16::from_le_bytes([b[0x10], b[0x11]])))
+        };
+        let up = self.up.clone();
+        let growth = mft::grow(
+            l.rec,
+            GrowParams {
+                record_size: rs,
+                cluster_size: cs,
+                upcase: &up,
+                reuse: l.exts,
+            },
+            &mut self.clusters,
+            &mut self.records,
+            &mut header,
+        )?;
+        // From here on a failure leaves a half-grown MFT: poison the writer.
+        let r = self.write_growth(growth);
+        if r.is_err() {
+            self.failed = true;
+            return r;
+        }
+        self.mft_grew = true;
+        let mut guard = reader
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = mount(guard.source.clone())?;
+        Ok(())
+    }
+
+    fn write_growth(&mut self, g: mft::Growth) -> Result<()> {
+        self.ensure_dirty()?;
+        for (off, bytes) in self.clusters.take_dirty() {
+            stream::write(&*self.target, &self.bitmap_runs, self.cs, off, &bytes)?;
+        }
+        self.target.flush()?;
+        // The new layout is the one the records are written through.
+        self.mft_runs = runs_of(&g.placed.records, attr::DATA);
+        if let Some(r) = g.bitmap_runs {
+            self.mbitmap_runs = r;
+        }
+        for (off, bytes) in &g.bitmap_write {
+            stream::write(&*self.target, &self.mbitmap_runs, self.cs, *off, bytes)?;
+        }
+        let zeros = vec![0u8; self.rs];
+        for n in g.new_records.clone() {
+            self.write_record_at(n, &zeros)?;
+        }
+        let mut recs = g.placed.records;
+        if recs.is_empty() {
+            return Err(refuse("MFT growth placed no record"));
+        }
+        let base = recs.remove(0);
+        for r in &recs {
+            self.write_record_at(r.number, &r.encode(self.rs)?)?;
+        }
+        self.target.flush()?;
+        self.write_record_mirrored(0, &base.encode(self.rs)?)?;
+        self.target.flush()?;
+        // The bitmap pieces the growth did not rewrite.
+        for (off, bytes) in self.records.take_dirty() {
+            stream::write(&*self.target, &self.mbitmap_runs, self.cs, off, &bytes)?;
+        }
+        self.target.flush()
+    }
+}

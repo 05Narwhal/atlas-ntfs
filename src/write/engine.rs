@@ -23,21 +23,22 @@ use super::alloc::{Bits, ClusterMap};
 use super::index::IndexWriter;
 use super::logfile::{self, LogState};
 use super::mft::RecordMap;
-use super::record::{Attr, Rec, Value};
+use super::record::{Rec, Value};
 use super::stream::{self, RunsStore, refuse};
 use crate::attr;
 use crate::boot::Geometry;
 use crate::le::other;
 use crate::node::RawBody;
-use crate::record::{IN_USE, REF_MASK};
+
 use crate::runs::Run;
 use crate::{Ntfs, mount};
 use atlas_fs_core::error::{Error, Location, Result};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
 const STRUCTURE: &str = "NTFS write";
-/// Bytes per piece when the log is overwritten.
-const FAILED: &str = "a write to this volume failed; Windows will check it the next time it is connected";
+/// Shown when an earlier commit failed half way.
+const FAILED: &str =
+    "a write to this volume failed; Windows will check it the next time it is connected";
 /// `$Volume`'s dirty flag.
 pub const VOLUME_DIRTY: u16 = 0x0001;
 /// Records whose change is also written to `$MFTMirr`.
@@ -56,8 +57,10 @@ pub struct WriteOptions {
 pub(crate) enum Step {
     /// A record, encoded, at its MFT slot.
     Record(u64, Vec<u8>),
-    /// Bytes at a disk offset (an index block, a list, a bitmap piece).
-    Disk(u64, Vec<u8>),
+    /// Bytes at an offset of a stream given by its runs (an index block, an
+    /// attribute list, an index bitmap): the runs as they stand after this
+    /// transaction extended the attribute.
+    Runs(Arc<Vec<Run>>, u64, Vec<u8>),
 }
 
 /// A file as the operation sees it: base and extension records merged.
@@ -67,8 +70,10 @@ pub(crate) struct Loaded {
     pub exts: Vec<(u64, u16)>,
     /// The old non-resident attribute list's clusters, freed on re-placement.
     pub list_runs: Vec<Run>,
-    pub created: bool,
     pub deleted: bool,
+    /// The commit priority of its record (5 new, 20 changed, 30 only index
+    /// entries removed, 40 freed).
+    pub prio: u8,
 }
 
 /// The index of a folder being changed.
@@ -76,6 +81,9 @@ pub(crate) struct DirIndex {
     pub w: IndexWriter<RunsStore>,
     pub adds: bool,
     pub removes: bool,
+    /// The index `$BITMAP` as it was on disk (the union with the new one is
+    /// written before the blocks, design §4.3).
+    pub old_bitmap: Vec<u8>,
 }
 
 /// What one transaction has staged.
@@ -113,6 +121,8 @@ pub(crate) struct Vol {
     /// The volume's dirty bit is set on disk.
     pub dirty: bool,
     pub failed: bool,
+    /// The volume makes DOS names (sampled at mount, design §6.6).
+    pub dos_names: bool,
     /// A metadata write of the running commit has reached the disk.
     pub touched: bool,
     pub txn: Txn,
@@ -132,28 +142,33 @@ impl Vol {
         let geo = fs.geo.clone();
         let (rs, cs) = (geo.record_size as usize, u64::from(geo.cluster_size));
         let ctx = fs.ctx();
-        let stream_of = |n: u64, ty: u32, name: &[u8]| -> Result<(Vec<Run>, u64, Arc<dyn BlockSource>)> {
-            let attrs = ctx.attributes(n)?;
-            for a in &attrs {
-                if a.ty == ty && a.name == name {
-                    if let RawBody::NonResident(fd) = &a.body {
+        let stream_of =
+            |n: u64, ty: u32, name: &[u8]| -> Result<(Vec<Run>, u64, Arc<dyn BlockSource>)> {
+                let attrs = ctx.attributes(n)?;
+                for a in &attrs {
+                    if a.ty == ty
+                        && a.name == name
+                        && let RawBody::NonResident(fd) = &a.body
+                    {
                         let src: Arc<dyn BlockSource> = fd.clone();
                         return Ok((fd.runs().runs().to_vec(), fd.len(), src));
                     }
                 }
-            }
-            Err(refuse("A system file has an unusual layout: read-only"))
-        };
+                Err(refuse("A system file has an unusual layout: read-only"))
+            };
         let (mft_runs, mft_len, _) = stream_of(0, attr::DATA, &[])?;
         let (mirror_runs, _, _) = stream_of(1, attr::DATA, &[])?;
         let (log_runs, log_len, _) = stream_of(2, attr::DATA, &[])?;
         let (bitmap_runs, _, bitmap_src) = stream_of(6, attr::DATA, &[])?;
         let (mbitmap_runs, _, mbitmap_src) = stream_of(0, attr::BITMAP, &[])
             .map_err(|_| refuse("The MFT bitmap is resident: unusual volume layout, read-only"))?;
-        let mut clusters = ClusterMap::new(Bits::new(bitmap_src, geo.cluster_count)?, geo.cluster_count);
+        let mut clusters =
+            ClusterMap::new(Bits::new(bitmap_src, geo.cluster_count)?, geo.cluster_count);
         // Metadata files' clusters are never handed out.
         for n in [0u64, 1, 2, 4, 6, 7, 8, 9, 10] {
-            let Ok(attrs) = ctx.attributes(n) else { continue };
+            let Ok(attrs) = ctx.attributes(n) else {
+                continue;
+            };
             for a in &attrs {
                 if let Some((runs, _)) = runs_of(&a.body) {
                     for r in runs {
@@ -171,11 +186,11 @@ impl Vol {
             .unwrap_or(0);
         let (zs, zl) = ClusterMap::default_zone(mft_end, geo.cluster_count);
         clusters.set_zone(zs, zl);
-        let records = RecordMap::new(mbitmap_src, mft_len / u64::from(geo.record_size))?;
-        let log_reset = matches!(
-            logfile::check(&*stream_source(fs, 2)?)?,
-            LogState::Reset
-        );
+        let records = RecordMap::new(
+            mbitmap_src,
+            mft_len.checked_div(u64::from(geo.record_size)).unwrap_or(0),
+        )?;
+        let log_reset = matches!(logfile::check(&*stream_source(fs, 2)?)?, LogState::Reset);
         let flags = fs.volume_state()?.flags;
         Ok(Self {
             target,
@@ -195,6 +210,7 @@ impl Vol {
             log_reset,
             dirty: flags & VOLUME_DIRTY != 0,
             failed: false,
+            dos_names: false,
             touched: false,
             txn: Txn::default(),
             mft_grew: false,
@@ -229,13 +245,17 @@ impl Vol {
         Ok(buf)
     }
 
+    pub(crate) fn write_record_at(&self, n: u64, bytes: &[u8]) -> Result<()> {
+        self.write_record(n, bytes)
+    }
+
     fn write_record(&self, n: u64, bytes: &[u8]) -> Result<()> {
         let at = n.saturating_mul(self.rs as u64);
         stream::write(&*self.target, &self.mft_runs, self.cs, at, bytes)
     }
 
     /// Writes record `n` and, for the first four, its mirror copy.
-    fn write_record_mirrored(&self, n: u64, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn write_record_mirrored(&self, n: u64, bytes: &[u8]) -> Result<()> {
         self.write_record(n, bytes)?;
         if n < MIRRORED {
             let at = n.saturating_mul(self.rs as u64);
@@ -272,16 +292,25 @@ impl Vol {
         for a in &mut rec.attrs {
             if a.ty == attr::VOLUME_INFORMATION
                 && let Value::Resident { data, .. } = &mut a.value
-                && data.len() >= 12
+                && let Some(f) = data.get_mut(10..12)
+                && let Ok(cur) = <[u8; 2]>::try_from(&*f)
             {
-                let flags = u16::from_le_bytes([data[10], data[11]]);
-                let flags = if on { flags | VOLUME_DIRTY } else { flags & !VOLUME_DIRTY };
-                data[10..12].copy_from_slice(&flags.to_le_bytes());
+                let flags = u16::from_le_bytes(cur);
+                let flags = if on {
+                    flags | VOLUME_DIRTY
+                } else {
+                    flags & !VOLUME_DIRTY
+                };
+                f.copy_from_slice(&flags.to_le_bytes());
                 done = true;
             }
         }
         if !done {
-            return Err(other(STRUCTURE, Location::Object(3), "no $VOLUME_INFORMATION"));
+            return Err(other(
+                STRUCTURE,
+                Location::Object(3),
+                "no $VOLUME_INFORMATION",
+            ));
         }
         let bytes = rec.encode(self.rs)?;
         self.write_record_mirrored(3, &bytes)?;
@@ -293,7 +322,14 @@ impl Vol {
     /// The first write of any operation: the log reset, then the dirty bit.
     pub fn ensure_dirty(&mut self) -> Result<()> {
         if !self.log_reset {
-            stream::fill(&*self.target, &self.log_runs, self.cs, 0, self.log_len, 0xFF)?;
+            stream::fill(
+                &*self.target,
+                &self.log_runs,
+                self.cs,
+                0,
+                self.log_len,
+                0xFF,
+            )?;
             self.flush()?;
             self.log_reset = true;
         }
@@ -327,6 +363,7 @@ impl Vol {
         if self.failed {
             return Err(refuse(FAILED));
         }
+        self.ensure_free_records(reader)?;
         self.txn = Txn::default();
         self.touched = false;
         self.mft_grew = false;
@@ -374,11 +411,12 @@ impl Vol {
 
     /// The writes of one commit, in the order of design §4.3.
     fn commit(&mut self) -> Result<()> {
+        // From the first write of any kind a failure poisons the writer.
+        self.touched = true;
         self.ensure_dirty()?;
         // 1. File data is on disk already (streamed by the operation).
         self.flush()?;
         // 2. The allocations.
-        self.touched = true;
         self.write_bitmaps()?;
         self.flush()?;
         // 3. Index blocks, then records, by priority.
@@ -387,7 +425,9 @@ impl Vol {
         let mut mirror: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         for (_, step) in &steps {
             match step {
-                Step::Disk(at, bytes) => self.target.write_at(*at, bytes)?,
+                Step::Runs(runs, at, bytes) => {
+                    stream::write(&*self.target, runs, self.cs, *at, bytes)?;
+                }
                 Step::Record(n, bytes) => {
                     self.write_record(*n, bytes)?;
                     if *n < MIRRORED {
@@ -462,7 +502,8 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Resul
     let source: Arc<dyn BlockSource> = target.clone();
     let reader = mount(source)?;
     reader.check_writable()?;
-    let vol = Vol::open(target, &reader, opts)?;
+    let mut vol = Vol::open(target, &reader, opts)?;
+    vol.dos_names = super::dos::volume_makes_dos_names(&reader)?;
     Ok(NtfsWrite {
         vol: Mutex::new(vol),
         reader: RwLock::new(reader),
@@ -487,20 +528,4 @@ impl NtfsWrite {
     pub fn is_dirty(&self) -> bool {
         self.lock().dirty
     }
-}
-
-/// The attribute of `rec` with this type and name.
-pub(crate) fn find_attr<'a>(rec: &'a Rec, ty: u32, name: &str) -> Option<&'a Attr> {
-    let name: Vec<u16> = name.encode_utf16().collect();
-    rec.attrs.iter().find(|a| a.ty == ty && a.name == name)
-}
-
-/// The base record number of a file reference.
-pub(crate) fn number_of(file_ref: u64) -> u64 {
-    file_ref & REF_MASK
-}
-
-/// True when the record flags say in use.
-pub(crate) fn in_use(flags: u16) -> bool {
-    flags & IN_USE != 0
 }

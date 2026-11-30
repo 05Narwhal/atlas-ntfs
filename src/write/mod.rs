@@ -1,24 +1,35 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 Julian A. Loy.
 
-//! Writing NTFS (work in progress, Disk Atlas Y3 lane N).
+//! Writing NTFS (Disk Atlas Y3 lane N).
 //!
-//! Built so far: the checks that come before any write ([`volume`]: the
-//! refusals of a volume Disk Atlas will not write) and the `$LogFile` reader
-//! they use ([`logfile`]). Nothing here writes a byte.
+//! [`mount_writable`] mounts a volume for writing after every refusal of
+//! [`volume`] (nothing is written by the mount). Operations run as
+//! transactions ([`engine`]): they stage records, index changes and
+//! allocations in memory, and one commit writes them in the order of design
+//! §4.3. `$LogFile` is reset on the first write and the volume's dirty bit
+//! is set until `close`.
 
 pub mod alloc;
 pub mod dos;
+pub mod engine;
+mod fs_impl;
+mod grow;
 pub mod index;
 pub mod links;
 pub mod logfile;
 pub mod mft;
 pub mod names;
+pub mod ops;
 pub mod record;
 pub mod runs;
 pub mod stream;
 pub mod volume;
 
+pub use engine::{NtfsWrite, WriteOptions, mount_writable};
+
+#[cfg(test)]
+mod engine_tests;
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]

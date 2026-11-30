@@ -1,0 +1,1157 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The operations of the writable mount (design §4, §5, §6.2): loading a file
+//! or a folder into the transaction, `create_dir`, `create_file`, `remove`,
+//! `rename`, `overwrite`, and the two steps that turn what an operation
+//! staged into writes: `finish_indexes` and `place_files`.
+//!
+//! Everything here works on memory (`Txn`); [`Vol::transact`] commits it.
+
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use super::dos::{self, Plan};
+use super::engine::{DirIndex, Loaded, Step, Vol};
+use super::index::{Collation, Entry, IndexWriter, Insert};
+use super::links;
+use super::mft::append_runs;
+use super::names::{self, NameValue};
+use super::record::{self, Attr, NonRes, Placement, Rec, Value, file_ref};
+use super::stream::{self, RunsStore, refuse};
+use crate::attr;
+use crate::le::other;
+use crate::record::{IN_USE, IS_DIR, REF_MASK};
+use crate::runs::Run;
+use crate::upcase::Upcase;
+use atlas_fs_core::error::{Error, IoContext, Location, Result};
+use atlas_fs_core::fs::{NewTimes, Timestamp};
+use atlas_fs_core::io::block::BlockSource;
+
+const STRUCTURE: &str = "NTFS write";
+/// The root folder's record.
+pub(crate) const ROOT: u64 = 5;
+/// The first record a user file may live in.
+pub(crate) const FIRST_USER: u64 = 24;
+/// `FILE_ATTRIBUTE_ARCHIVE`.
+const ARCHIVE: u32 = 0x20;
+/// Ticks between 1601-01-01 and 1970-01-01.
+const EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+/// The most bytes a resident index `$BITMAP` takes before it moves out.
+const RESIDENT_BITMAP: usize = 128;
+/// Bytes streamed per piece of file data.
+const PIECE: u64 = 1 << 20;
+/// Priorities of the commit's steps (engine.rs).
+const P_NEW: u8 = 5;
+pub(crate) const P_MODIFIED: u8 = 20;
+const P_REMOVES: u8 = 30;
+const P_FREED: u8 = 40;
+
+/// What an operation does to an item, for the restrictions of design §3.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum What {
+    Create,
+    Rename,
+    Remove,
+    Overwrite,
+}
+
+fn le32(b: &[u8], at: usize) -> Option<u32> {
+    let s = b.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes(<[u8; 4]>::try_from(s).ok()?))
+}
+
+/// Writes `bytes` at `at` of `buf` (a miss writes nothing: callers size the buffer).
+fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
+    if let Some(dst) = buf.get_mut(at..at.saturating_add(bytes.len())) {
+        dst.copy_from_slice(bytes);
+    }
+}
+
+/// Why this item may not be changed that way, or `None` (design §3 per item,
+/// and what lane N4 still owns).
+pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static str> {
+    let dir = rec.flags & IS_DIR != 0;
+    if rec.number < FIRST_USER && !(rec.number == ROOT && what == What::Create) {
+        return Some("This is a system file of the volume");
+    }
+    let std = rec.find(attr::STANDARD_INFORMATION, &[]);
+    if let Some(Attr {
+        value: Value::Resident { data, .. },
+        ..
+    }) = std
+        && le32(data, 0x28).is_some_and(|v| v != 0)
+    {
+        return Some("This folder is case sensitive: not supported yet");
+    }
+    let has = |ty: u32| rec.attrs.iter().any(|a| a.ty == ty);
+    let encrypted = rec
+        .attrs
+        .iter()
+        .any(|a| a.ty == attr::DATA && a.flags & attr::FLAG_ENCRYPTED != 0)
+        || rec.attrs.iter().any(|a| {
+            a.ty == attr::LOGGED_UTILITY_STREAM && a.name.iter().copied().eq("$EFS".encode_utf16())
+        });
+    if encrypted && matches!(what, What::Overwrite) {
+        return Some("This file is encrypted (EFS): its content cannot be changed");
+    }
+    if has(attr::REPARSE_POINT) {
+        return Some("This is a reparse point: not supported yet");
+    }
+    if matches!(what, What::Rename | What::Remove) && has(0x40) {
+        return Some("This file has an object id: not supported yet");
+    }
+    if matches!(what, What::Overwrite)
+        && rec
+            .attrs
+            .iter()
+            .any(|a| a.ty == attr::DATA && a.flags & (attr::FLAG_COMPRESSED | 0x8000) != 0)
+    {
+        return Some("Compressed and sparse files cannot be overwritten yet");
+    }
+    if matches!(what, What::Rename | What::Remove) && links::link_count(rec).is_ok_and(|c| c > 1) {
+        return Some("This file has several names: not supported yet");
+    }
+    if dir && matches!(what, What::Overwrite) {
+        return Some("Folders have no data to overwrite");
+    }
+    // The root's special folders.
+    if let Ok(names) = links::names_of(rec) {
+        for (_, n) in &names {
+            if n.parent & REF_MASK == ROOT
+                && ["System Volume Information", "$RECYCLE.BIN"]
+                    .iter()
+                    .any(|s| {
+                        up.compare(n.name.iter().copied(), s.encode_utf16())
+                            == std::cmp::Ordering::Equal
+                    })
+            {
+                return Some("This is a system folder of the volume");
+            }
+        }
+    }
+    None
+}
+
+/// A key that carries only a name, for looking an entry up by it.
+pub(crate) fn name_key(name: &[u16]) -> Vec<u8> {
+    NameValue {
+        parent: 0,
+        times: [0; 4],
+        allocated: 0,
+        real: 0,
+        attrs: 0,
+        reparse_tag: 0,
+        namespace: 1,
+        name: name.to_vec(),
+    }
+    .encode()
+}
+
+fn ticks_of(t: Option<Timestamp>) -> Option<u64> {
+    let t = t?;
+    let ticks = EPOCH_TICKS.saturating_add(i128::from(t.unix_nanos()) / 100);
+    u64::try_from(ticks.max(1)).ok()
+}
+
+fn clusters_of(runs: &[Run]) -> u64 {
+    runs.iter().fold(0u64, |a, r| a.saturating_add(r.len))
+}
+
+/// All extents of the attribute `ty`/`name` joined: the runs from VCN 0 and
+/// the first extent's sizes.
+fn merged(rec: &Rec, ty: u32, name: &[u16]) -> Option<NonRes> {
+    let mut ex: Vec<&NonRes> = rec
+        .attrs
+        .iter()
+        .filter(|a| a.ty == ty && a.name == name)
+        .filter_map(|a| match &a.value {
+            Value::NonResident(n) => Some(n),
+            Value::Resident { .. } => None,
+        })
+        .collect();
+    ex.sort_by_key(|n| n.start_vcn);
+    let first = ex.first()?;
+    let mut all = (*first).clone();
+    all.runs = ex.iter().flat_map(|n| n.runs.iter().cloned()).collect();
+    Some(all)
+}
+
+/// Replaces every extent of `ty`/`name` by this one.
+fn set_attr(rec: &mut Rec, ty: u32, name: &str, flags: u16, value: Value) -> Result<()> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    rec.attrs.retain(|a| !(a.ty == ty && a.name == units));
+    rec.add(Attr {
+        ty,
+        name: units,
+        flags,
+        id: 0,
+        value,
+    })?;
+    Ok(())
+}
+
+fn set_resident(rec: &mut Rec, ty: u32, name: &str, data: Vec<u8>) -> Result<()> {
+    set_attr(rec, ty, name, 0, Value::Resident { data, indexed: 0 })
+}
+
+/// The `$STANDARD_INFORMATION` value of a new item (the 72-byte form).
+fn std_info_value(times: [u64; 4], attrs: u32, security_id: u32) -> Vec<u8> {
+    let mut v = vec![0u8; 0x48];
+    for (i, t) in times.iter().enumerate() {
+        put(&mut v, i.saturating_mul(8), &t.to_le_bytes());
+    }
+    put(&mut v, 0x20, &attrs.to_le_bytes());
+    put(&mut v, 0x34, &security_id.to_le_bytes());
+    v
+}
+
+/// Sets the modified, MFT-changed and accessed times of the record's
+/// `$STANDARD_INFORMATION`.
+fn touch(rec: &mut Rec, now: u64, modified: Option<u64>) {
+    for a in &mut rec.attrs {
+        if a.ty == attr::STANDARD_INFORMATION
+            && let Value::Resident { data, .. } = &mut a.value
+            && data.len() >= 0x20
+        {
+            put(data, 0x08, &modified.unwrap_or(now).to_le_bytes());
+            put(data, 0x10, &now.to_le_bytes());
+            put(data, 0x18, &now.to_le_bytes());
+        }
+    }
+}
+
+/// The security id the record's `$STANDARD_INFORMATION` has (0 for none).
+fn security_id(rec: &Rec) -> u32 {
+    match rec.find(attr::STANDARD_INFORMATION, &[]).map(|a| &a.value) {
+        Some(Value::Resident { data, .. }) => le32(data, 0x34).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn not_found(n: u64) -> Error {
+    Error::NotFound { node: n }
+}
+
+/// What the file's data is, once streamed (before the record is built).
+pub(crate) struct Stored {
+    /// Clusters of a non-resident `$DATA`; empty for resident data.
+    pub runs: Vec<Run>,
+    /// The bytes of resident data.
+    pub resident: Option<Vec<u8>>,
+    pub len: u64,
+}
+
+impl Vol {
+    // ---- loading ----
+
+    /// Reads file `n` with its extension records merged.
+    pub(crate) fn load_file(&self, n: u64) -> Result<Loaded> {
+        let mut raw = self.read_raw(n)?;
+        let base = Rec::parse(&mut raw, n)?;
+        if base.flags & IN_USE == 0 || base.base != 0 {
+            return Err(not_found(n));
+        }
+        let mut exts = Vec::new();
+        let mut ext_recs = Vec::new();
+        let mut list_runs = Vec::new();
+        if let Some(la) = base.attrs.iter().find(|a| a.ty == attr::ATTRIBUTE_LIST) {
+            let list = match &la.value {
+                Value::Resident { data, .. } => data.clone(),
+                Value::NonResident(nr) => {
+                    let len = usize::try_from(nr.real)
+                        .ok()
+                        .filter(|l| *l <= 16 << 20)
+                        .ok_or_else(|| {
+                            other(STRUCTURE, Location::Object(n), "attribute list size")
+                        })?;
+                    let mut buf = vec![0u8; len];
+                    stream::read(&*self.target, &nr.runs, self.cs, 0, &mut buf)?;
+                    list_runs = nr.runs.clone();
+                    buf
+                }
+            };
+            let mut seen = BTreeSet::new();
+            for e in record::parse_list(&list)? {
+                let m = e.file_ref & REF_MASK;
+                if m == n || !seen.insert(m) {
+                    continue;
+                }
+                let mut raw = self.read_raw(m)?;
+                let ext = Rec::parse(&mut raw, m)?;
+                if ext.base & REF_MASK != n || ext.flags & IN_USE == 0 {
+                    return Err(other(STRUCTURE, Location::Object(m), "extension record"));
+                }
+                exts.push((m, ext.seq));
+                ext_recs.push(ext);
+            }
+        }
+        let rec = record::flatten(base, ext_recs)?;
+        Ok(Loaded {
+            rec,
+            exts,
+            list_runs,
+            deleted: false,
+            prio: P_MODIFIED,
+        })
+    }
+
+    /// The loaded file `n`, read on first use.
+    pub(crate) fn file(&mut self, n: u64) -> Result<&mut Loaded> {
+        if !self.txn.files.contains_key(&n) {
+            let l = self.load_file(n)?;
+            self.txn.files.insert(n, l);
+        }
+        self.txn.files.get_mut(&n).ok_or_else(|| not_found(n))
+    }
+
+    /// Bytes one VCN of an index counts.
+    fn vcn_unit(&self) -> u64 {
+        if u64::from(self.geo.index_block_size) < self.cs {
+            512
+        } else {
+            self.cs
+        }
+    }
+
+    /// How many bytes a folder's `$INDEX_ROOT` value may take in its record.
+    fn root_limit(&self, rec: &Rec) -> Result<usize> {
+        let mut r = rec.clone();
+        r.attrs.retain(|a| !(a.ty == attr::INDEX_ROOT));
+        let used = r.used_len(self.rs)?;
+        Ok(self.rs.saturating_sub(used).saturating_sub(0x20) & !7)
+    }
+
+    fn index_source(&self) -> Arc<dyn BlockSource> {
+        self.target.clone()
+    }
+
+    /// The index of folder `n`, opened on first use.
+    pub(crate) fn dir(&mut self, n: u64) -> Result<&mut DirIndex> {
+        if !self.txn.dirs.contains_key(&n) {
+            self.file(n)?;
+            let rec = &self.txn.files.get(&n).ok_or_else(|| not_found(n))?.rec;
+            if rec.flags & IS_DIR == 0 {
+                return Err(Error::unsupported("this item is not a folder"));
+            }
+            let (w, old_bitmap) = open_index(
+                rec,
+                n,
+                self.index_source(),
+                (self.cs, self.rs, u64::from(self.geo.index_block_size)),
+                self.up.clone(),
+            )?;
+            self.txn.dirs.insert(
+                n,
+                DirIndex {
+                    w,
+                    adds: false,
+                    removes: false,
+                    old_bitmap,
+                },
+            );
+        }
+        self.txn.dirs.get_mut(&n).ok_or_else(|| not_found(n))
+    }
+
+    /// The `$INDEX_ROOT` value of an empty folder.
+    fn empty_root(&self, n: u64, rec: &Rec) -> Result<Vec<u8>> {
+        let store = RunsStore {
+            source: self.index_source(),
+            runs: Vec::new(),
+            cluster_size: self.cs,
+        };
+        let mut w = IndexWriter::create(
+            store,
+            Collation::FileName,
+            attr::FILE_NAME,
+            usize::try_from(self.geo.index_block_size).unwrap_or(4096),
+            self.vcn_unit(),
+            self.up.clone(),
+            self.root_limit(rec)?,
+            n,
+        )?;
+        w.finish()?.root.ok_or_else(|| {
+            other(
+                STRUCTURE,
+                Location::Object(n),
+                "no root for an empty folder",
+            )
+        })
+    }
+
+    // ---- names ----
+
+    fn plan_names(&mut self, parent: u64, long: &[u16]) -> Result<Plan> {
+        let up = self.up.clone();
+        let generate = self.dos_names;
+        let d = self.dir(parent)?;
+        let w = &mut d.w;
+        dos::plan(long, generate, &up, &mut |cand| {
+            Ok(w.find_folded(&name_key(cand))?.is_some())
+        })
+    }
+
+    /// Adds the entries of `values` to folder `parent`.
+    fn insert_names(
+        &mut self,
+        parent: u64,
+        file_ref: u64,
+        values: &[NameValue],
+        shown: &str,
+    ) -> Result<()> {
+        let d = self.dir(parent)?;
+        for v in values {
+            match d.w.insert(Entry::file_name(file_ref, v.encode()))? {
+                Insert::Added => {}
+                Insert::Exists | Insert::FoldCollision => {
+                    return Err(Error::AlreadyExists {
+                        name: shown.to_owned(),
+                    });
+                }
+            }
+        }
+        d.adds = true;
+        Ok(())
+    }
+
+    fn remove_entries(&mut self, parent: u64, values: &[NameValue]) -> Result<()> {
+        let d = self.dir(parent)?;
+        for v in values {
+            d.w.remove(&v.encode())?;
+        }
+        d.removes = true;
+        Ok(())
+    }
+
+    fn name_values(plan: &Plan, long: &[u16], base: &NameValue) -> Vec<NameValue> {
+        let with = |namespace: u8, name: &[u16]| NameValue {
+            namespace,
+            name: name.to_vec(),
+            ..base.clone()
+        };
+        match plan {
+            Plan::NoDos => vec![with(dos::NO_DOS_NAMESPACE, long)],
+            Plan::Combined => vec![with(dos::WIN32_AND_DOS, long)],
+            Plan::Pair(short) => vec![with(dos::WIN32, long), with(dos::DOS, short)],
+        }
+    }
+
+    /// Checks that `parent` is a folder that may take new items and returns
+    /// its reference.
+    fn parent_ref(&mut self, parent: u64) -> Result<u64> {
+        let up = self.up.clone();
+        let l = self.file(parent)?;
+        if l.rec.flags & IS_DIR == 0 {
+            return Err(Error::unsupported("the destination is not a folder"));
+        }
+        if let Some(why) = restriction(&l.rec, What::Create, &up) {
+            return Err(refuse(why));
+        }
+        Ok(file_ref(parent, l.rec.seq))
+    }
+
+    fn alloc_record(&mut self) -> Result<(u64, u16)> {
+        let (rs, cs) = (self.rs as u64, self.cs);
+        let target = self.target.clone();
+        let runs = self.mft_runs.clone();
+        let mut seq_of = |m: u64| -> Result<u16> {
+            let mut b = [0u8; 2];
+            stream::read(
+                &*target,
+                &runs,
+                cs,
+                m.saturating_mul(rs).saturating_add(0x10),
+                &mut b,
+            )?;
+            Ok(u16::from_le_bytes(b))
+        };
+        self.records.alloc(&mut seq_of)
+    }
+
+    // ---- data ----
+
+    /// Reads `len` bytes from `data`: into the record when they fit
+    /// `resident_room`, else straight into new clusters (design §5.6).
+    pub(crate) fn store_data(
+        &mut self,
+        data: &mut dyn Read,
+        len: u64,
+        resident_room: usize,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<Stored> {
+        let io = |e: std::io::Error, at: u64, n: u64| {
+            Error::io(IoContext::Read { offset: at, len: n }, e)
+        };
+        if len <= resident_room as u64 {
+            let mut buf = vec![0u8; usize::try_from(len).unwrap_or(0)];
+            data.read_exact(&mut buf).map_err(|e| io(e, 0, len))?;
+            if progress(len).is_break() {
+                return Err(Error::Cancelled);
+            }
+            return Ok(Stored {
+                runs: Vec::new(),
+                resident: Some(buf),
+                len,
+            });
+        }
+        let cs = self.cs;
+        let runs = self.clusters.alloc(len.div_ceil(cs))?;
+        let piece = PIECE.checked_div(cs).unwrap_or(1).max(1).saturating_mul(cs);
+        let mut buf = vec![0u8; usize::try_from(piece).map_err(|_| refuse("piece size"))?];
+        let mut done = 0u64;
+        while done < len {
+            let want = piece.min(len.saturating_sub(done));
+            let w = usize::try_from(want).unwrap_or(0);
+            let padded = usize::try_from(want.div_ceil(cs).saturating_mul(cs)).unwrap_or(w);
+            let chunk = buf
+                .get_mut(..padded)
+                .ok_or_else(|| refuse("piece larger than its buffer"))?;
+            let (head, tail) = chunk.split_at_mut(w.min(padded));
+            data.read_exact(head).map_err(|e| io(e, done, want))?;
+            tail.fill(0);
+            stream::write(&*self.target, &runs, cs, done, chunk)?;
+            done = done.saturating_add(want);
+            if progress(done).is_break() {
+                return Err(Error::Cancelled);
+            }
+        }
+        Ok(Stored {
+            runs,
+            resident: None,
+            len,
+        })
+    }
+
+    fn data_attr(&self, s: Stored) -> Attr {
+        match s.resident {
+            Some(bytes) => Attr::resident(attr::DATA, "", bytes),
+            None => {
+                let alloc = clusters_of(&s.runs).saturating_mul(self.cs);
+                Attr::non_resident(attr::DATA, "", NonRes::new(s.runs, alloc, s.len, s.len))
+            }
+        }
+    }
+
+    // ---- create ----
+
+    fn new_item(
+        &mut self,
+        parent: u64,
+        name: &str,
+        is_dir: bool,
+        times: &NewTimes,
+        stored: Option<Stored>,
+    ) -> Result<u64> {
+        let long = names::validate(name)?;
+        let pref = self.parent_ref(parent)?;
+        let sec = security_id(&self.file(parent)?.rec);
+        let plan = self.plan_names(parent, &long)?;
+        let (n, seq) = self.alloc_record()?;
+        let now = self.now();
+        let created = ticks_of(times.created).unwrap_or(now);
+        let modified = ticks_of(times.modified).unwrap_or(now);
+        let t = [created, modified, now, now];
+        let si_attrs = if is_dir { 0 } else { ARCHIVE };
+        let (alloc, real) = match &stored {
+            Some(s) => (clusters_of(&s.runs).saturating_mul(self.cs), s.len),
+            None => (0, 0),
+        };
+        let base = NameValue {
+            parent: pref,
+            times: t,
+            allocated: alloc,
+            real,
+            attrs: si_attrs
+                | if is_dir {
+                    attr::ATTR_DIRECTORY_INDEX
+                } else {
+                    0
+                },
+            reparse_tag: 0,
+            namespace: 1,
+            name: long.clone(),
+        };
+        let values = Self::name_values(&plan, &long, &base);
+        let mut rec = Rec::new(n, seq, if is_dir { IS_DIR } else { 0 });
+        rec.add(Attr::resident(
+            attr::STANDARD_INFORMATION,
+            "",
+            std_info_value(t, si_attrs, sec),
+        ))?;
+        for v in &values {
+            rec.add(links::file_name_attr(v))?;
+        }
+        rec.links = 1;
+        if is_dir {
+            let root = self.empty_root(n, &rec)?;
+            set_resident(&mut rec, attr::INDEX_ROOT, "$I30", root)?;
+        } else if let Some(s) = stored {
+            let a = self.data_attr(s);
+            rec.add(a)?;
+        }
+        self.insert_names(parent, file_ref(n, seq), &values, name)?;
+        let now_mod = now;
+        {
+            let p = self.file(parent)?;
+            touch(&mut p.rec, now_mod, None);
+        }
+        self.txn.files.insert(
+            n,
+            Loaded {
+                rec,
+                exts: Vec::new(),
+                list_runs: Vec::new(),
+                deleted: false,
+                prio: P_NEW,
+            },
+        );
+        Ok(n)
+    }
+
+    pub(crate) fn do_create_dir(
+        &mut self,
+        parent: u64,
+        name: &str,
+        times: &NewTimes,
+    ) -> Result<u64> {
+        self.new_item(parent, name, true, times, None)
+    }
+
+    pub(crate) fn do_create_file(
+        &mut self,
+        parent: u64,
+        name: &str,
+        data: &mut dyn Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<u64> {
+        // Fail on a bad name or a taken one before any data is read.
+        let long = names::validate(name)?;
+        self.parent_ref(parent)?;
+        self.name_free(parent, &long, name)?;
+        // The room a resident value would have in a record with the usual
+        // attributes (they are small: the record is rebuilt in `new_item`).
+        let room = self.new_file_room(&long);
+        let stored = self.store_data(data, len, room, progress)?;
+        self.new_item(parent, name, false, times, Some(stored))
+    }
+
+    fn name_free(&mut self, parent: u64, long: &[u16], shown: &str) -> Result<()> {
+        let d = self.dir(parent)?;
+        if d.w.find_folded(&name_key(long))?.is_some() {
+            return Err(Error::AlreadyExists {
+                name: shown.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Resident room of a new file's `$DATA`: the record without it.
+    fn new_file_room(&self, long: &[u16]) -> usize {
+        let mut r = Rec::new(FIRST_USER, 1, 0);
+        let _ = r.add(Attr::resident(
+            attr::STANDARD_INFORMATION,
+            "",
+            vec![0; 0x48],
+        ));
+        // A Win32 + DOS pair is the largest form.
+        for ns in [dos::WIN32, dos::DOS] {
+            let v = NameValue {
+                parent: 0,
+                times: [0; 4],
+                allocated: 0,
+                real: 0,
+                attrs: 0,
+                reparse_tag: 0,
+                namespace: ns,
+                name: if ns == dos::DOS {
+                    vec![0; 12]
+                } else {
+                    long.to_vec()
+                },
+            };
+            let _ = r.add(links::file_name_attr(&v));
+        }
+        r.resident_room(self.rs, 0).unwrap_or(0)
+    }
+
+    // ---- remove ----
+
+    pub(crate) fn do_remove(&mut self, n: u64) -> Result<()> {
+        let up = self.up.clone();
+        let rec = self.file(n)?.rec.clone();
+        if let Some(why) = restriction(&rec, What::Remove, &up) {
+            return Err(refuse(why));
+        }
+        let names = links::names_of(&rec)?;
+        let main = names
+            .iter()
+            .find(|(_, v)| v.namespace != dos::DOS)
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| other(STRUCTURE, Location::Object(n), "file has no name"))?;
+        let parent = main.parent & REF_MASK;
+        if rec.flags & IS_DIR != 0 && !self.dir(n)?.w.entries(1)?.is_empty() {
+            return Err(Error::NotEmpty);
+        }
+        let values: Vec<NameValue> = names.into_iter().map(|(_, v)| v).collect();
+        self.remove_entries(parent, &values)?;
+        let now = self.now();
+        touch(&mut self.file(parent)?.rec, now, None);
+        self.txn.dirs.remove(&n);
+        let l = self.file(n)?;
+        l.deleted = true;
+        l.prio = P_FREED;
+        Ok(())
+    }
+
+    // ---- rename ----
+
+    pub(crate) fn do_rename(&mut self, n: u64, new_parent: u64, new_name: &str) -> Result<()> {
+        let up = self.up.clone();
+        let long = names::validate(new_name)?;
+        let rec = self.file(n)?.rec.clone();
+        if let Some(why) = restriction(&rec, What::Rename, &up) {
+            return Err(refuse(why));
+        }
+        let pref = self.parent_ref(new_parent)?;
+        let names = links::names_of(&rec)?;
+        let old = names
+            .iter()
+            .find(|(_, v)| v.namespace != dos::DOS)
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| other(STRUCTURE, Location::Object(n), "file has no name"))?;
+        let old_parent = old.parent & REF_MASK;
+        if old_parent == new_parent && old.name == long {
+            return Ok(());
+        }
+        // A folder cannot go into itself or below itself.
+        if rec.flags & IS_DIR != 0 {
+            let mut at = new_parent;
+            for _ in 0..4096 {
+                if at == n {
+                    return Err(Error::unsupported("a folder cannot be moved into itself"));
+                }
+                if at == ROOT {
+                    break;
+                }
+                let l = self.file(at)?;
+                let up_ref = links::names_of(&l.rec)?
+                    .into_iter()
+                    .find(|(_, v)| v.namespace != dos::DOS)
+                    .map(|(_, v)| v.parent & REF_MASK)
+                    .ok_or_else(|| other(STRUCTURE, Location::Object(at), "folder has no name"))?;
+                at = up_ref;
+            }
+        }
+        let old_values: Vec<NameValue> = names.into_iter().map(|(_, v)| v).collect();
+        let same = old_parent == new_parent;
+        // Same folder: the old entries go first, so the new name may differ
+        // from the old one only in case.
+        if same {
+            self.remove_entries(old_parent, &old_values)?;
+        } else {
+            self.name_free(new_parent, &long, new_name)?;
+        }
+        let plan = self.plan_names(new_parent, &long)?;
+        let base = NameValue {
+            parent: pref,
+            namespace: 1,
+            name: long.clone(),
+            ..old.clone()
+        };
+        let values = Self::name_values(&plan, &long, &base);
+        self.insert_names(new_parent, file_ref(n, rec.seq), &values, new_name)?;
+        if !same {
+            self.remove_entries(old_parent, &old_values)?;
+        }
+        let now = self.now();
+        {
+            let l = self.file(n)?;
+            l.rec.attrs.retain(|a| a.ty != attr::FILE_NAME);
+            for v in &values {
+                l.rec.add(links::file_name_attr(v))?;
+            }
+            touch(&mut l.rec, now, None);
+        }
+        for p in [old_parent, new_parent] {
+            touch(&mut self.file(p)?.rec, now, None);
+        }
+        Ok(())
+    }
+
+    // ---- overwrite ----
+
+    pub(crate) fn do_overwrite(
+        &mut self,
+        n: u64,
+        data: &mut dyn Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let up = self.up.clone();
+        let mut rec = self.file(n)?.rec.clone();
+        if let Some(why) = restriction(&rec, What::Overwrite, &up) {
+            return Err(refuse(why));
+        }
+        let names = links::names_of(&rec)?;
+        let mut old_runs = Vec::new();
+        for a in &rec.attrs {
+            if a.ty == attr::DATA
+                && a.name.is_empty()
+                && let Value::NonResident(nr) = &a.value
+            {
+                old_runs.extend(nr.runs.iter().filter(|r| r.lcn.is_some()).cloned());
+            }
+        }
+        rec.attrs
+            .retain(|a| !(a.ty == attr::DATA && a.name.is_empty()));
+        let room = rec.resident_room(self.rs, 0)?;
+        let stored = self.store_data(data, len, room, progress)?;
+        let (alloc, real) = (
+            clusters_of(&stored.runs).saturating_mul(self.cs),
+            stored.len,
+        );
+        let a = self.data_attr(stored);
+        let now = self.now();
+        let modified = ticks_of(times.modified).unwrap_or(now);
+        // The file's own record: new data, the size and times in every name.
+        let mut values = Vec::new();
+        for a_ in &mut rec.attrs {
+            if a_.ty == attr::FILE_NAME
+                && let Value::Resident { data, .. } = &mut a_.value
+            {
+                let mut v = NameValue::parse(data)?;
+                v.allocated = alloc;
+                v.real = real;
+                v.times[1] = modified;
+                v.times[2] = now;
+                v.times[3] = now;
+                *data = v.encode();
+                values.push(v);
+            }
+        }
+        rec.add(a)?;
+        touch(&mut rec, now, Some(modified));
+        // The entries duplicate the names: change them with the record.
+        for (_, old) in &names {
+            let parent = old.parent & REF_MASK;
+            let new = values
+                .iter()
+                .find(|v| v.namespace == old.namespace && v.name == old.name)
+                .cloned()
+                .ok_or_else(|| other(STRUCTURE, Location::Object(n), "name vanished"))?;
+            let d = self.dir(parent)?;
+            if !d
+                .w
+                .replace(Entry::file_name(file_ref(n, rec.seq), new.encode()))?
+            {
+                return Err(other(
+                    STRUCTURE,
+                    Location::Object(n),
+                    "name has no index entry",
+                ));
+            }
+            d.adds = true;
+        }
+        self.txn.free_runs.extend(old_runs);
+        self.file(n)?.rec = rec;
+        Ok(())
+    }
+
+    // ---- turning the staged changes into writes ----
+
+    /// Encodes every changed folder index into its record and the writes of
+    /// its blocks and bitmap (design §5.4).
+    pub(crate) fn finish_indexes(&mut self) -> Result<()> {
+        let dirs: Vec<u64> = self.txn.dirs.keys().copied().collect();
+        let (cs, bs) = (self.cs, u64::from(self.geo.index_block_size));
+        let i30: Vec<u16> = "$I30".encode_utf16().collect();
+        for n in dirs {
+            let Some(mut d) = self.txn.dirs.remove(&n) else {
+                continue;
+            };
+            if !d.adds && !d.removes {
+                continue;
+            }
+            let ch = d.w.finish()?;
+            let prio = if d.adds { P_MODIFIED } else { P_REMOVES };
+            let block_prio = if d.adds { 10 } else { P_REMOVES };
+            let loaded = self.txn.files.get_mut(&n).ok_or_else(|| not_found(n))?;
+            let rec = &mut loaded.rec;
+            if loaded.prio == P_MODIFIED {
+                loaded.prio = prio;
+            }
+            if let Some(root) = ch.root {
+                set_resident(rec, attr::INDEX_ROOT, "$I30", root)?;
+            }
+            // `$INDEX_ALLOCATION`: grown to cover every block.
+            let need_bytes = ch.blocks_total.saturating_mul(bs);
+            let mut runs = merged(rec, attr::INDEX_ALLOCATION, &i30)
+                .map(|m| m.runs)
+                .unwrap_or_default();
+            let have = clusters_of(&runs);
+            let need = need_bytes.div_ceil(cs);
+            let had_attr = rec.find(attr::INDEX_ALLOCATION, &i30).is_some();
+            if need > have {
+                let new = self.clusters.alloc(need.saturating_sub(have))?;
+                append_runs(&mut runs, have, &new);
+            }
+            if need > have || (ch.blocks_total > 0 && !had_attr) {
+                let attr_runs = runs.clone();
+                set_attr(
+                    rec,
+                    attr::INDEX_ALLOCATION,
+                    "$I30",
+                    0,
+                    Value::NonResident(NonRes::new(
+                        attr_runs,
+                        clusters_of(&runs).saturating_mul(cs),
+                        need_bytes,
+                        need_bytes,
+                    )),
+                )?;
+            }
+            let runs = Arc::new(runs);
+            if let Some(bm) = ch.bitmap {
+                let existing = merged(rec, attr::BITMAP, &i30);
+                if existing.is_none() && bm.len() <= RESIDENT_BITMAP {
+                    set_resident(rec, attr::BITMAP, "$I30", bm)?;
+                } else {
+                    let mut bruns = existing.map(|m| m.runs).unwrap_or_default();
+                    let have = clusters_of(&bruns);
+                    let need = (bm.len() as u64).div_ceil(cs);
+                    if need > have {
+                        let new = self.clusters.alloc(need.saturating_sub(have))?;
+                        append_runs(&mut bruns, have, &new);
+                    }
+                    let len = bm.len() as u64;
+                    set_attr(
+                        rec,
+                        attr::BITMAP,
+                        "$I30",
+                        0,
+                        Value::NonResident(NonRes::new(
+                            bruns.clone(),
+                            clusters_of(&bruns).saturating_mul(cs),
+                            len,
+                            len,
+                        )),
+                    )?;
+                    // New bits set and freed bits still set go first; the
+                    // final bitmap goes after the record.
+                    let mut union = bm.clone();
+                    if d.old_bitmap.len() > union.len() {
+                        union.resize(d.old_bitmap.len(), 0);
+                    }
+                    for (u, o) in union.iter_mut().zip(&d.old_bitmap) {
+                        *u |= *o;
+                    }
+                    let bruns = Arc::new(bruns);
+                    self.txn
+                        .steps
+                        .push((8, Step::Runs(bruns.clone(), 0, union)));
+                    self.txn.steps.push((35, Step::Runs(bruns, 0, bm)));
+                }
+            }
+            for b in ch.blocks {
+                self.txn
+                    .steps
+                    .push((block_prio, Step::Runs(runs.clone(), b.offset, b.bytes)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fits every changed file into records and stages their writes.
+    pub(crate) fn place_files(&mut self) -> Result<()> {
+        let files = std::mem::take(&mut self.txn.files);
+        let up = self.up.clone();
+        let (rs, cs) = (self.rs, self.cs);
+        for (n, l) in files {
+            if l.deleted {
+                self.stage_delete(n, l)?;
+                continue;
+            }
+            let Loaded {
+                rec,
+                exts,
+                list_runs,
+                prio,
+                ..
+            } = l;
+            self.txn.free_runs.extend(list_runs.iter().cloned());
+            let target = self.target.clone();
+            let mruns = self.mft_runs.clone();
+            let mut seq_of = |m: u64| -> Result<u16> {
+                let mut b = [0u8; 2];
+                stream::read(
+                    &*target,
+                    &mruns,
+                    cs,
+                    (m).saturating_mul(rs as u64).saturating_add(0x10),
+                    &mut b,
+                )?;
+                Ok(u16::from_le_bytes(b))
+            };
+            let records = &mut self.records;
+            let clusters = &mut self.clusters;
+            let mut alloc_record = || records.alloc(&mut seq_of);
+            let mut alloc_clusters = |c: u64| clusters.alloc(c);
+            let mut p = Placement {
+                record_size: rs,
+                cluster_size: cs,
+                upcase: &up,
+                reuse: exts,
+                pin_first_extent: None,
+                alloc_record: &mut alloc_record,
+                alloc_clusters: &mut alloc_clusters,
+            };
+            let placed = record::place(rec, &mut p)?;
+            if let Some(list) = placed.list {
+                self.txn.steps.push((
+                    prio.saturating_sub(1),
+                    Step::Runs(Arc::new(list.runs), 0, list.bytes),
+                ));
+            }
+            let mut recs = placed.records;
+            if recs.is_empty() {
+                return Err(other(
+                    STRUCTURE,
+                    Location::Object(n),
+                    "placement gave no record",
+                ));
+            }
+            let base = recs.remove(0);
+            for r in recs {
+                let bytes = r.encode(rs)?;
+                self.txn.steps.push((prio, Step::Record(r.number, bytes)));
+            }
+            let bytes = base.encode(rs)?;
+            self.txn.steps.push((prio, Step::Record(n, bytes)));
+            for f in placed.freed {
+                self.stage_free_record(f)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_free_record(&mut self, n: u64) -> Result<()> {
+        let mut raw = self.read_raw(n)?;
+        let mut r = Rec::parse(&mut raw, n)?;
+        r.flags &= !IN_USE;
+        r.links = 0;
+        let bytes = r.encode(self.rs)?;
+        self.txn.steps.push((P_FREED, Step::Record(n, bytes)));
+        self.txn.free_records.push(n);
+        Ok(())
+    }
+
+    fn stage_delete(&mut self, n: u64, l: Loaded) -> Result<()> {
+        for a in &l.rec.attrs {
+            if let Value::NonResident(nr) = &a.value {
+                self.txn
+                    .free_runs
+                    .extend(nr.runs.iter().filter(|r| r.lcn.is_some()).cloned());
+            }
+        }
+        self.txn.free_runs.extend(l.list_runs.iter().cloned());
+        let mut rec = l.rec;
+        rec.flags &= !IN_USE;
+        rec.links = 0;
+        let bytes = rec.encode(self.rs)?;
+        self.txn.steps.push((P_FREED, Step::Record(n, bytes)));
+        self.txn.free_records.push(n);
+        for (m, _) in l.exts {
+            self.stage_free_record(m)?;
+        }
+        Ok(())
+    }
+}
+
+impl Vol {
+    /// Checks a name without writing (the rename field and the drop use it).
+    pub(crate) fn check_name(&mut self, parent: u64, name: &str) -> Result<()> {
+        self.txn = super::engine::Txn::default();
+        let r = (|| {
+            let long = names::validate(name)?;
+            self.parent_ref(parent)?;
+            self.name_free(parent, &long, name)
+        })();
+        self.txn = super::engine::Txn::default();
+        r
+    }
+}
+
+/// How many bytes a folder's `$INDEX_ROOT` value may take in its record.
+pub(crate) fn root_limit_of(rec: &Rec, rs: usize) -> Result<usize> {
+    let mut r = rec.clone();
+    r.attrs.retain(|a| a.ty != attr::INDEX_ROOT);
+    let used = r.used_len(rs)?;
+    Ok(rs.saturating_sub(used).saturating_sub(0x20) & !7)
+}
+
+/// Opens the `$I30` index of the folder record `rec` (number `n`) for
+/// reading and writing, with the index bitmap as it is on disk.
+/// `sizes` is `(cluster size, record size, index block size)`.
+pub(crate) fn open_index(
+    rec: &Rec,
+    n: u64,
+    source: Arc<dyn BlockSource>,
+    sizes: (u64, usize, u64),
+    up: Arc<Upcase>,
+) -> Result<(IndexWriter<RunsStore>, Vec<u8>)> {
+    let (cs, rs, block) = sizes;
+    let i30: Vec<u16> = "$I30".encode_utf16().collect();
+    let root = match rec.find(attr::INDEX_ROOT, &i30).map(|a| &a.value) {
+        Some(Value::Resident { data, .. }) => data.clone(),
+        _ => {
+            return Err(other(
+                STRUCTURE,
+                Location::Object(n),
+                "folder has no $INDEX_ROOT",
+            ));
+        }
+    };
+    let alloc = merged(rec, attr::INDEX_ALLOCATION, &i30);
+    let (runs, blocks_total) = match &alloc {
+        Some(a) => (a.runs.clone(), a.real.checked_div(block).unwrap_or(0)),
+        None => (Vec::new(), 0),
+    };
+    let old_bitmap = match rec.find(attr::BITMAP, &i30).map(|a| &a.value) {
+        Some(Value::Resident { data, .. }) => data.clone(),
+        Some(Value::NonResident(_)) => {
+            let m = merged(rec, attr::BITMAP, &i30)
+                .ok_or_else(|| other(STRUCTURE, Location::Object(n), "index bitmap"))?;
+            let len = usize::try_from(m.real)
+                .ok()
+                .filter(|l| *l <= 16 << 20)
+                .ok_or_else(|| other(STRUCTURE, Location::Object(n), "index bitmap size"))?;
+            let mut buf = vec![0u8; len];
+            stream::read(&*source, &m.runs, cs, 0, &mut buf)?;
+            buf
+        }
+        None => Vec::new(),
+    };
+    let unit = if block < cs { 512 } else { cs };
+    let store = RunsStore {
+        source,
+        runs,
+        cluster_size: cs,
+    };
+    let w = IndexWriter::open(
+        store,
+        &root,
+        old_bitmap.clone(),
+        blocks_total,
+        unit,
+        up,
+        root_limit_of(rec, rs)?,
+        n,
+    )?;
+    Ok((w, old_bitmap))
+}

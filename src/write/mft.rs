@@ -82,6 +82,18 @@ impl RecordMap {
         Ok(self.bits.find(FIRST_FILE, self.records, false)?.is_some())
     }
 
+    /// True when at least `k` records from 24 up are free.
+    pub fn has_free_n(&mut self, k: u64) -> Result<bool> {
+        let mut at = FIRST_FILE;
+        for _ in 0..k {
+            match self.bits.find(at, self.records, false)? {
+                Some(i) => at = i.saturating_add(1),
+                None => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     fn take(&mut self, n: u64, seq_of: &mut dyn FnMut(u64) -> Result<u16>) -> Result<(u64, u16)> {
         let seq = next_sequence(seq_of(n)?);
         self.bits.set_range(n, n.saturating_add(1), true)?;
@@ -233,7 +245,7 @@ fn clusters_of(runs: &[Run]) -> u64 {
 
 /// Appends `new` (cluster runs, VCNs from 0) to `runs`, which end at VCN
 /// `end`, merging with the last run when the clusters are adjacent.
-fn append_runs(runs: &mut Vec<Run>, end: u64, new: &[Run]) {
+pub(crate) fn append_runs(runs: &mut Vec<Run>, end: u64, new: &[Run]) {
     let mut vcn = end;
     for r in new {
         if let (Some(last), Some(lcn)) = (runs.last_mut(), r.lcn)

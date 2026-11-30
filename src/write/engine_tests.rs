@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The writable mount over the in-memory fixture: operations, read back
+//! through the reader, and the checker.
+
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use super::engine::{NtfsWrite, WriteOptions, mount_writable};
+use super::fixture::Fixture;
+use atlas_fs_core::error::Error;
+use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes, NodeId, Stream};
+use atlas_fs_core::io::block::{BlockSource, MemTarget};
+
+/// What the checker says about the fixture before any write (its gaps are
+/// leaks by construction); a written volume may have no problem beyond these.
+pub(crate) fn assert_clean_since(t: &MemTarget, baseline: &[String]) {
+    let r = crate::check::check(Arc::new(MemTarget::new(t.snapshot())));
+    assert!(r.is_crash_safe(), "{:?}", r.problems);
+    let new: Vec<_> = r
+        .problems
+        .iter()
+        .filter(|p| !baseline.contains(&p.text))
+        .collect();
+    assert!(new.is_empty(), "{new:?}");
+}
+
+pub(crate) fn baseline() -> Vec<String> {
+    let t = MemTarget::new(
+        Fixture {
+            nonres_mft_bitmap: true,
+            ..Fixture::default()
+        }
+        .build(),
+    );
+    crate::check::check(Arc::new(t))
+        .problems
+        .into_iter()
+        .map(|p| p.text)
+        .collect()
+}
+
+pub(crate) fn opts() -> WriteOptions {
+    WriteOptions {
+        fixed_now: Some(133_000_000_000_000_000),
+    }
+}
+
+pub(crate) fn writable() -> (NtfsWrite, Arc<MemTarget>) {
+    let t = Arc::new(MemTarget::new(
+        Fixture {
+            nonres_mft_bitmap: true,
+            ..Fixture::default()
+        }
+        .build(),
+    ));
+    (mount_writable(t.clone(), opts()).expect("mounts"), t)
+}
+
+fn go(_: u64) -> ControlFlow<()> {
+    ControlFlow::Continue(())
+}
+
+pub(crate) fn put(fs: &NtfsWrite, dir: NodeId, name: &str, bytes: &[u8]) -> NodeId {
+    fs.create_file(
+        dir,
+        name,
+        &mut &bytes[..],
+        bytes.len() as u64,
+        &NewTimes::default(),
+        &mut go,
+    )
+    .expect("create_file")
+}
+
+pub(crate) fn read(fs: &NtfsWrite, n: NodeId) -> Vec<u8> {
+    let src = fs.open(n, Stream::Data).expect("open");
+    let mut v = vec![0u8; usize::try_from(src.len()).unwrap()];
+    src.read_at(0, &mut v).expect("read");
+    v
+}
+
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+#[test]
+fn create_dir_and_files_read_back() {
+    let (fs, t) = writable();
+    let root = fs.root();
+    let d = fs
+        .create_dir(root, "docs", &NewTimes::default())
+        .expect("dir");
+    let small = put(&fs, d, "a.txt", b"hello");
+    let big_bytes = pattern(100_000, 7);
+    let big = put(&fs, d, "big.bin", &big_bytes);
+    let empty = put(&fs, d, "empty", b"");
+    assert_eq!(
+        fs.lookup(root, "DOCS").unwrap(),
+        Some(d),
+        "found in any case"
+    );
+    assert_eq!(fs.lookup(d, "a.txt").unwrap(), Some(small));
+    assert_eq!(read(&fs, small), b"hello");
+    assert_eq!(read(&fs, big), big_bytes);
+    assert_eq!(read(&fs, empty), b"");
+    assert!(fs.is_dirty(), "dirty while open");
+    fs.close().expect("close");
+    assert!(!fs.is_dirty());
+    // A fresh read mount of the bytes sees the same.
+    let again = crate::mount(Arc::new(MemTarget::new(t.snapshot()))).expect("remount");
+    let d2 = again.lookup(again.root(), "docs").unwrap().expect("docs");
+    let b2 = again.lookup(d2, "big.bin").unwrap().expect("big");
+    let src = again.open(b2, Stream::Data).unwrap();
+    let mut v = vec![0u8; 100_000];
+    src.read_at(0, &mut v).unwrap();
+    assert_eq!(v, big_bytes);
+    assert_clean_since(&t, &baseline());
+}
+
+#[test]
+fn names_are_refused_or_clash() {
+    let (fs, _) = writable();
+    let root = fs.root();
+    put(&fs, root, "Same", b"x");
+    let e = fs
+        .create_file(
+            root,
+            "SAME",
+            &mut &b"y"[..],
+            1,
+            &NewTimes::default(),
+            &mut go,
+        )
+        .unwrap_err();
+    assert!(matches!(e, Error::AlreadyExists { .. }), "{e:?}");
+    for bad in ["a:b", "CON", "x.", "a<b", ""] {
+        let e = fs.create_dir(root, bad, &NewTimes::default()).unwrap_err();
+        assert!(matches!(e, Error::InvalidName { .. }), "{bad}: {e:?}");
+    }
+    assert!(fs.check_name(root, "fine").is_ok());
+    assert!(fs.check_name(root, "same").is_err());
+}
+
+#[test]
+fn many_files_grow_the_mft_and_the_folder_index() {
+    let (fs, t) = writable();
+    let root = fs.root();
+    let d = fs.create_dir(root, "many", &NewTimes::default()).unwrap();
+    let mut names = Vec::new();
+    for i in 0..100 {
+        let name = format!("file-number-{i:04}.txt");
+        let bytes = pattern(i % 50, i as u8);
+        let n = put(&fs, d, &name, &bytes);
+        names.push((name, n, bytes));
+    }
+    for (name, n, bytes) in &names {
+        assert_eq!(fs.lookup(d, name).unwrap(), Some(*n));
+        assert_eq!(&read(&fs, *n), bytes);
+    }
+    fs.close().unwrap();
+    assert_clean_since(&t, &baseline());
+}
+
+#[test]
+fn remove_rename_overwrite() {
+    let (fs, t) = writable();
+    let root = fs.root();
+    let a = fs.create_dir(root, "a", &NewTimes::default()).unwrap();
+    let b = fs.create_dir(root, "b", &NewTimes::default()).unwrap();
+    let f = put(&fs, a, "f.txt", &pattern(5000, 1));
+    // Overwrite with more data, then with less.
+    fs.overwrite(
+        f,
+        &mut &pattern(9000, 2)[..],
+        9000,
+        &NewTimes::default(),
+        &mut go,
+    )
+    .unwrap();
+    assert_eq!(read(&fs, f), pattern(9000, 2));
+    fs.overwrite(f, &mut &b"tiny"[..], 4, &NewTimes::default(), &mut go)
+        .unwrap();
+    assert_eq!(read(&fs, f), b"tiny");
+    // Move and rename (case only too).
+    fs.rename(f, b, "g.txt").unwrap();
+    assert_eq!(fs.lookup(a, "f.txt").unwrap(), None);
+    assert_eq!(fs.lookup(b, "g.txt").unwrap(), Some(f));
+    fs.rename(f, b, "G.TXT").unwrap();
+    assert_eq!(fs.lookup(b, "g.txt").unwrap(), Some(f));
+    // A folder with content cannot go; an empty one can.
+    assert!(matches!(fs.remove(b), Err(Error::NotEmpty)));
+    fs.remove(f).unwrap();
+    assert_eq!(fs.lookup(b, "g.txt").unwrap(), None);
+    fs.remove(b).unwrap();
+    assert_eq!(fs.lookup(root, "b").unwrap(), None);
+    // A folder cannot move into itself.
+    assert!(fs.rename(a, a, "a2").is_err());
+    fs.close().unwrap();
+    assert_clean_since(&t, &baseline());
+}
+
+#[test]
+fn system_files_are_refused() {
+    let (fs, _) = writable();
+    for n in [0u64, 2, 6, 11] {
+        assert!(fs.remove(NodeId(n)).is_err(), "{n}");
+        assert!(fs.rename(NodeId(n), fs.root(), "x").is_err(), "{n}");
+    }
+    let s = fs.write_support(NodeId(6));
+    assert!(!s.remove.is_yes());
+}
+
+// ---- crash cuts (design §10.3) ----
+
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use atlas_fs_core::error::{IoContext, Result};
+use atlas_fs_core::io::block::BlockTarget;
+
+/// A target whose writes stop working after `left` of them.
+pub(crate) struct Cut {
+    pub inner: Arc<MemTarget>,
+    pub left: AtomicI64,
+    pub writes: AtomicI64,
+}
+
+impl BlockSource for Cut {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn sector_size(&self) -> u32 {
+        512
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+}
+
+impl BlockTarget for Cut {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.left.fetch_sub(1, Ordering::SeqCst) <= 0 {
+            return Err(Error::io(
+                IoContext::Write {
+                    offset,
+                    len: buf.len() as u64,
+                },
+                std::io::Error::other("cut"),
+            ));
+        }
+        self.inner.write_at(offset, buf)
+    }
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `op` on a fresh fixture with writes cut after every count from 0 to
+/// the number the whole operation makes; after each cut the bytes must be
+/// crash-safe and mount.
+pub(crate) fn crash_cuts(setup: impl Fn(&NtfsWrite), op: impl Fn(&NtfsWrite) -> bool) {
+    let base = baseline();
+    let fresh = |left: i64| {
+        let mem = Arc::new(MemTarget::new(
+            Fixture {
+                nonres_mft_bitmap: true,
+                ..Fixture::default()
+            }
+            .build(),
+        ));
+        let cut = Arc::new(Cut {
+            inner: mem.clone(),
+            left: AtomicI64::new(i64::MAX / 2),
+            writes: AtomicI64::new(0),
+        });
+        let fs = mount_writable(cut.clone(), opts()).expect("mounts");
+        setup(&fs);
+        cut.writes.store(0, Ordering::SeqCst);
+        cut.left.store(left, Ordering::SeqCst);
+        (fs, cut, mem)
+    };
+    let (fs, cut, _) = fresh(i64::MAX / 2);
+    assert!(op(&fs), "the uncut run succeeds");
+    let total = cut.writes.load(Ordering::SeqCst);
+    assert!(total > 3, "an operation writes several times: {total}");
+
+    for n in 0..total {
+        let (fs, _, mem) = fresh(n);
+        let ok = op(&fs);
+        assert!(!ok, "cut {n} of {total} made the operation fail");
+        let r = crate::check::check(Arc::new(MemTarget::new(mem.snapshot())));
+        assert!(r.is_crash_safe(), "cut {n} of {total}: {:?}", r.problems);
+        let _ = base.len();
+        let again =
+            crate::mount(Arc::new(MemTarget::new(mem.snapshot()))).expect("mounts after a cut");
+        let _ = again.read_dir(again.root()).and_then(|mut d| {
+            let mut out = atlas_fs_core::fs::DirBatch::default();
+            d.next_batch(&mut out, 1000)
+        });
+    }
+}
+
+#[test]
+fn a_cut_during_create_file_never_leaves_damage() {
+    crash_cuts(
+        |_| {},
+        |fs| {
+            let d = match fs.create_dir(fs.root(), "d", &NewTimes::default()) {
+                Ok(d) => d,
+                Err(_) => return false,
+            };
+            let big = pattern(20_000, 3);
+            fs.create_file(
+                d,
+                "big",
+                &mut &big[..],
+                big.len() as u64,
+                &NewTimes::default(),
+                &mut go,
+            )
+            .is_ok()
+        },
+    );
+}
+
+#[test]
+fn a_cut_during_a_folder_push_down_never_leaves_damage() {
+    crash_cuts(
+        |fs| {
+            let d = fs.create_dir(fs.root(), "d", &NewTimes::default()).unwrap();
+            for i in 0..4 {
+                put(fs, d, &format!("seed-file-with-a-long-name-{i}"), b"x");
+            }
+        },
+        |fs| {
+            let d = fs.lookup(fs.root(), "d").unwrap().unwrap();
+            // Enough names to push the root down into a block.
+            for i in 0..12 {
+                let name = format!("added-file-with-a-long-name-{i:02}");
+                if fs
+                    .create_file(d, &name, &mut &b"y"[..], 1, &NewTimes::default(), &mut go)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            true
+        },
+    );
+}
+
+#[test]
+fn a_cut_during_remove_rename_and_overwrite_never_leaves_damage() {
+    crash_cuts(
+        |fs| {
+            let a = fs.create_dir(fs.root(), "a", &NewTimes::default()).unwrap();
+            fs.create_dir(fs.root(), "b", &NewTimes::default()).unwrap();
+            put(fs, a, "f", &pattern(6000, 9));
+            put(fs, a, "g", b"small");
+        },
+        |fs| {
+            let root = fs.root();
+            let a = fs.lookup(root, "a").unwrap().unwrap();
+            let b = fs.lookup(root, "b").unwrap().unwrap();
+            let f = fs.lookup(a, "f").unwrap().unwrap();
+            let g = fs.lookup(a, "g").unwrap().unwrap();
+            let nine = pattern(9000, 1);
+            fs.overwrite(f, &mut &nine[..], 9000, &NewTimes::default(), &mut go)
+                .is_ok()
+                && fs.rename(f, b, "moved").is_ok()
+                && fs.remove(g).is_ok()
+        },
+    );
+}
+
+/// Writes a tree into the image named by `Y3_N3_IMAGE` (made by `mkntfs`) and
+/// a manifest of `path<TAB>length<TAB>sha256` to `Y3_N3_IMAGE.manifest`, for
+/// `ntfsfix -n`, `ntfsls` and `ntfscat` to check from WSL.
+#[test]
+#[ignore = "needs an image made by mkntfs: set Y3_N3_IMAGE"]
+fn write_into_a_mkntfs_image() {
+    use sha2::{Digest, Sha256};
+    let Ok(path) = std::env::var("Y3_N3_IMAGE") else {
+        return;
+    };
+    let target = Arc::new(
+        atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).expect("opens"),
+    );
+    let fs = mount_writable(target, WriteOptions::default()).expect("mounts writable");
+    let mut manifest = String::new();
+    let mut note = |p: &str, bytes: &[u8]| {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        manifest.push_str(&format!("{p}\t{}\t{hex}\n", bytes.len()));
+    };
+    let root = fs.root();
+    let docs = fs.create_dir(root, "docs", &NewTimes::default()).unwrap();
+    let many = fs.create_dir(root, "many", &NewTimes::default()).unwrap();
+    for (name, len, seed) in [
+        ("small.txt", 20, 1u8),
+        ("medium.bin", 5000, 2),
+        ("big.bin", 3_000_000, 3),
+    ] {
+        let b = pattern(len, seed);
+        put(&fs, docs, name, &b);
+        note(&format!("docs/{name}"), &b);
+    }
+    // Enough names for a multi-level folder index, and enough files to grow `$MFT`.
+    for i in 0..2500 {
+        let name = format!("a-fairly-long-file-name-number-{i:05}.txt");
+        let b = pattern(i % 700, i as u8);
+        put(&fs, many, &name, &b);
+        if i % 3 == 0 {
+            fs.remove(fs.lookup(many, &name).unwrap().unwrap()).unwrap();
+        } else {
+            note(&format!("many/{name}"), &b);
+        }
+    }
+    let f = fs.lookup(docs, "medium.bin").unwrap().unwrap();
+    let nb = pattern(70_000, 9);
+    fs.overwrite(
+        f,
+        &mut &nb[..],
+        nb.len() as u64,
+        &NewTimes::default(),
+        &mut go,
+    )
+    .unwrap();
+    fs.rename(f, root, "moved-medium.bin").unwrap();
+    manifest = manifest.replace("docs/medium.bin\t5000", "moved-medium.bin\t70000");
+    let mut h = Sha256::new();
+    h.update(&nb);
+    let new_hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let lines: Vec<String> = manifest
+        .lines()
+        .map(|l| {
+            if l.starts_with("moved-medium.bin") {
+                format!("moved-medium.bin\t70000\t{new_hex}")
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect();
+    fs.close().unwrap();
+    std::fs::write(format!("{path}.manifest"), lines.join("\n") + "\n").unwrap();
+}
+
+/// Our checker over the image `Y3_N3_IMAGE` (after the test above wrote it).
+#[test]
+#[ignore = "needs the image the write test made: set Y3_N3_IMAGE"]
+fn check_the_written_image() {
+    let Ok(path) = std::env::var("Y3_N3_IMAGE") else {
+        return;
+    };
+    let src =
+        atlas_fs_core::io::file::FileSource::open(std::path::Path::new(&path)).expect("opens");
+    let r = crate::check::check(Arc::new(src));
+    assert!(
+        r.is_clean(),
+        "{:?} (truncated: {})",
+        r.problems,
+        r.truncated
+    );
+}

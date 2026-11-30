@@ -98,6 +98,7 @@ use upcase::Upcase;
 
 pub mod attr;
 pub mod boot;
+pub mod check;
 pub mod compressed;
 #[cfg(test)]
 mod fuzz_seeds;
