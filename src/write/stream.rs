@@ -26,25 +26,25 @@ fn pieces(
     f: &mut dyn FnMut(u64, u64, u64) -> Result<()>,
 ) -> Result<()> {
     let mut at = offset;
-    let end = offset.checked_add(len).ok_or_else(|| {
-        other(STRUCTURE, Location::Unspecified, "stream range overflows")
-    })?;
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| other(STRUCTURE, Location::Unspecified, "stream range overflows"))?;
     while at < end {
-        let vcn = at / cluster_size;
+        let vcn = at.checked_div(cluster_size).unwrap_or(0);
         // Runs are in VCN order.
         let i = runs.partition_point(|r| r.vcn.saturating_add(r.len) <= vcn);
-        let run = runs
-            .get(i)
-            .filter(|r| r.vcn <= vcn)
-            .ok_or_else(|| other(STRUCTURE, Location::Unspecified, "range is outside the runs"))?;
+        let run = runs.get(i).filter(|r| r.vcn <= vcn).ok_or_else(|| {
+            other(
+                STRUCTURE,
+                Location::Unspecified,
+                "range is outside the runs",
+            )
+        })?;
         let lcn = run
             .lcn
             .ok_or_else(|| other(STRUCTURE, Location::Unspecified, "range is in a hole"))?;
         let into = at.saturating_sub(run.vcn.saturating_mul(cluster_size));
-        let run_left = run
-            .len
-            .saturating_mul(cluster_size)
-            .saturating_sub(into);
+        let run_left = run.len.saturating_mul(cluster_size).saturating_sub(into);
         let take = run_left.min(end.saturating_sub(at));
         let disk = lcn
             .checked_mul(cluster_size)
@@ -110,7 +110,7 @@ pub fn fill(
     pieces(runs, cluster_size, offset, len, &mut |disk, _, take| {
         let mut done = 0u64;
         while done < take {
-            let n = (take - done).min(PIECE);
+            let n = take.saturating_sub(done).min(PIECE);
             let src = chunk
                 .get(..usize_of(n)?)
                 .ok_or_else(|| other(STRUCTURE, Location::Unspecified, "fill piece"))?;
@@ -152,9 +152,21 @@ mod tests {
     #[test]
     fn pieces_cross_runs_and_stop_at_holes() {
         let runs = [
-            Run { vcn: 0, len: 2, lcn: Some(10) },
-            Run { vcn: 2, len: 1, lcn: None },
-            Run { vcn: 3, len: 1, lcn: Some(3) },
+            Run {
+                vcn: 0,
+                len: 2,
+                lcn: Some(10),
+            },
+            Run {
+                vcn: 2,
+                len: 1,
+                lcn: None,
+            },
+            Run {
+                vcn: 3,
+                len: 1,
+                lcn: Some(3),
+            },
         ];
         let mut seen = Vec::new();
         pieces(&runs, 8, 12, 4, &mut |d, a, t| {

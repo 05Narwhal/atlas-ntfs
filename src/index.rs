@@ -447,6 +447,11 @@ pub fn lookup_scan(tree: &Tree, up: &Upcase, want: &[u16]) -> Result<Option<u64>
 fn view_data<'a>(buf: &'a [u8], pos: usize, entry: &Entry<'_>, loc: Location) -> Result<&'a [u8]> {
     let off = usize::from(u16_at(buf, pos)?);
     let len = usize::from(u16_at(buf, pos.saturating_add(2))?);
+    if len == 0 {
+        // `$R` and similar indexes carry their facts in the key: no data, and
+        // whatever offset the writer left is not read.
+        return Ok(&[]);
+    }
     let end = off
         .checked_add(len)
         .filter(|&e| off >= ENTRY_HEADER && e <= entry.len)

@@ -181,6 +181,12 @@ fn in_use(fs: &Ntfs, n: u64) -> bool {
 }
 
 /// The names and record numbers in `$Extend`'s index.
+#[cfg(test)]
+pub(super) fn extend_children_for_tests(fs: &Ntfs) -> Result<Vec<(String, u64)>> {
+    extend_children(fs)
+}
+
+/// The names and record numbers in `$Extend`'s index.
 fn extend_children(fs: &Ntfs) -> Result<Vec<(String, u64)>> {
     let tree = fs.tree_of(NodeId(EXTEND_RECORD))?;
     let mut walker = Walker::new(tree);

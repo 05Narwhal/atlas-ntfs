@@ -8,7 +8,9 @@
 //! they use ([`logfile`]). Nothing here writes a byte.
 
 pub mod alloc;
+pub mod dos;
 pub mod index;
+pub mod links;
 pub mod logfile;
 pub mod mft;
 pub mod names;
@@ -21,6 +23,8 @@ pub mod volume;
 mod fixture;
 #[cfg(test)]
 mod index_tests;
+#[cfg(test)]
+mod measure_tests;
 #[cfg(test)]
 mod placement_tests;
 #[cfg(test)]

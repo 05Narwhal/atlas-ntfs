@@ -59,7 +59,10 @@ pub fn validate(name: &str) -> Result<Vec<u16>> {
         if u < 32 {
             return Err(invalid("a name cannot contain control characters"));
         }
-        if matches!(u, 0x5C | 0x2F | 0x3A | 0x2A | 0x3F | 0x22 | 0x3C | 0x3E | 0x7C) {
+        if matches!(
+            u,
+            0x5C | 0x2F | 0x3A | 0x2A | 0x3F | 0x22 | 0x3C | 0x3E | 0x7C
+        ) {
             return Err(invalid("a name cannot contain \\ / : * ? \" < > |"));
         }
     }
@@ -96,18 +99,17 @@ pub struct NameValue {
 impl NameValue {
     /// The bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = vec![0u8; 0x42];
-        v[0..8].copy_from_slice(&self.parent.to_le_bytes());
-        for (i, t) in self.times.iter().enumerate() {
-            let at = 8usize.saturating_add(i.saturating_mul(8));
-            v[at..at + 8].copy_from_slice(&t.to_le_bytes());
+        let mut v = Vec::with_capacity(0x42usize.saturating_add(self.name.len().saturating_mul(2)));
+        v.extend_from_slice(&self.parent.to_le_bytes());
+        for t in &self.times {
+            v.extend_from_slice(&t.to_le_bytes());
         }
-        v[0x28..0x30].copy_from_slice(&self.allocated.to_le_bytes());
-        v[0x30..0x38].copy_from_slice(&self.real.to_le_bytes());
-        v[0x38..0x3C].copy_from_slice(&self.attrs.to_le_bytes());
-        v[0x3C..0x40].copy_from_slice(&self.reparse_tag.to_le_bytes());
-        v[0x40] = u8::try_from(self.name.len()).unwrap_or(255);
-        v[0x41] = self.namespace;
+        v.extend_from_slice(&self.allocated.to_le_bytes());
+        v.extend_from_slice(&self.real.to_le_bytes());
+        v.extend_from_slice(&self.attrs.to_le_bytes());
+        v.extend_from_slice(&self.reparse_tag.to_le_bytes());
+        v.push(u8::try_from(self.name.len()).unwrap_or(255));
+        v.push(self.namespace);
         for u in &self.name {
             v.extend_from_slice(&u.to_le_bytes());
         }
@@ -142,11 +144,33 @@ mod tests {
 
     #[test]
     fn good_and_bad_names() {
-        assert_eq!(validate("a.txt").unwrap(), "a.txt".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(
+            validate("a.txt").unwrap(),
+            "a.txt".encode_utf16().collect::<Vec<_>>()
+        );
         assert!(validate("ünï çødé 😀.bin").is_ok());
         for bad in [
-            "", ".", "..", "a:b", "a/b", "a\\b", "a*", "a?", "a\"", "a<", "a>", "a|", "a\u{1}",
-            "a ", "a.", "CON", "con.txt", "Nul", "COM1", "lpt9.x", "aux.tar.gz",
+            "",
+            ".",
+            "..",
+            "a:b",
+            "a/b",
+            "a\\b",
+            "a*",
+            "a?",
+            "a\"",
+            "a<",
+            "a>",
+            "a|",
+            "a\u{1}",
+            "a ",
+            "a.",
+            "CON",
+            "con.txt",
+            "Nul",
+            "COM1",
+            "lpt9.x",
+            "aux.tar.gz",
         ] {
             assert!(validate(bad).is_err(), "{bad:?} accepted");
         }
@@ -177,7 +201,10 @@ mod tests {
         let bytes = v.encode();
         let back = NameValue::parse(&bytes).unwrap();
         assert_eq!(back.name, v.name);
-        assert_eq!((back.parent, back.times, back.real), (v.parent, v.times, 12));
+        assert_eq!(
+            (back.parent, back.times, back.real),
+            (v.parent, v.times, 12)
+        );
         assert_eq!(bytes.len(), 0x42 + 10);
     }
 }

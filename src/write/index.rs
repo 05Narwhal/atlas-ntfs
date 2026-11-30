@@ -212,8 +212,15 @@ impl Entry {
 
     /// A view index entry (`$SII`, `$SDH`, `$R`, `$O`).
     pub fn view(key: Vec<u8>, data: Vec<u8>) -> Self {
+        // An entry without data (`$R`) still gives the data offset: the end of
+        // the key, with a length of 0 (measured on a Windows 11 `$R`, N4).
+        let head = if data.is_empty() {
+            u64::try_from(ENTRY_HEADER.saturating_add(key.len())).unwrap_or(0)
+        } else {
+            0
+        };
         Self {
-            head: 0,
+            head,
             key,
             data,
             tail: Vec::new(),
