@@ -166,34 +166,47 @@ fn a_missing_or_different_backup_boot_sector_is_refused() {
 }
 
 #[test]
-fn the_backup_sector_bitlocker_leaves_passes_and_other_fills_do_not() {
+#[allow(clippy::single_range_in_vec_init)]
+fn the_backup_sector_bitlocker_leaves_passes_only_under_bitlocker() {
     // Measured on Windows-encrypted volumes: the last sector is all 0x57.
-    assert_eq!(
-        verdict(&Fixture {
-            backup_fill: Some(0x57),
-            ..Fixture::default()
-        }),
-        None
-    );
-    for fill in [0x00u8, 0x56, 0x58, 0xFF] {
-        refused(
-            &Fixture {
-                backup_fill: Some(fill),
-                ..Fixture::default()
-            },
-            "boot sector and its backup",
-        );
-    }
-    // One byte off the fill is a damaged backup, not BitLocker's.
-    let mut img = Fixture {
+    let f = Fixture {
         backup_fill: Some(0x57),
         ..Fixture::default()
+    };
+    // A plain volume with that last sector stays read-only (Julian, e1130070942521).
+    refused(&f, "boot sector and its backup");
+    // The caller that knows it is under BitLocker gets it accepted, together
+    // with the reserved-space check (the fixture's system clusters stand in).
+    let fs = f.mount();
+    let c = CLUSTER as u64;
+    fs.check_writable_under_bitlocker(&[0..c]).unwrap();
+    fs.check_writable_under_bitlocker(&[]).unwrap();
+    let size = super::fixture::CLUSTERS as u64 * c;
+    assert!(fs.check_writable_under_bitlocker(&[0..size]).is_err());
+    // Any other fill, and one byte off the fill, is a damaged backup in both.
+    for fill in [0x00u8, 0x56, 0x58, 0xFF] {
+        let g = Fixture {
+            backup_fill: Some(fill),
+            ..Fixture::default()
+        };
+        refused(&g, "boot sector and its backup");
+        assert!(matches!(
+            g.mount().check_writable_under_bitlocker(&[]),
+            Err(Error::ReadOnly { .. })
+        ));
     }
-    .build();
+    let mut img = f.build();
     let last = img.len() - 1;
     img[last] = 0;
     let fs = crate::mount(Arc::new(MemSource::new(img))).expect("mounts");
-    assert!(matches!(fs.check_writable(), Err(Error::ReadOnly { .. })));
+    assert!(matches!(
+        fs.check_writable_under_bitlocker(&[]),
+        Err(Error::ReadOnly { .. })
+    ));
+    // A good backup passes both ways.
+    let good = Fixture::default().mount();
+    good.check_writable().unwrap();
+    good.check_writable_under_bitlocker(&[0..c]).unwrap();
 }
 
 #[test]
@@ -418,7 +431,7 @@ fn mkntfs_images_pass_the_preflight() {
 
 /// Windows-encrypted volumes, decrypted to files (`Y3_F4_IMAGES`, a list
 /// separated by `;`; made by atlas-bitlocker's `real_header_fields_and_decrypted_dump`):
-/// the preflight accepts their backup boot sector (all `0x57`) and `$Bitmap`
+/// the under-BitLocker preflight accepts their backup boot sector (all `0x57`; the plain one refuses it) and `$Bitmap`
 /// marks BitLocker's reserved space (measured: three 64 KiB metadata blocks
 /// and the 8 KiB header copy) as used.
 #[test]
@@ -434,16 +447,15 @@ fn windows_bitlocker_volumes_pass_the_preflight_and_account_for_their_space() {
             FileSource::open(std::path::Path::new(path)).unwrap(),
         ))
         .unwrap();
-        fs.check_writable()
-            .unwrap_or_else(|e| panic!("{path}: preflight: {e}"));
+        assert!(fs.check_writable().is_err(), "{path}: plain preflight");
         let reserved = [
             35_586_048..35_651_584,
             50_966_528..51_032_064,
             66_347_008..66_412_544,
             35_651_584..35_659_776,
         ];
-        fs.check_reserved_in_use(&reserved)
-            .unwrap_or_else(|e| panic!("{path}: reserved: {e}"));
+        fs.check_writable_under_bitlocker(&reserved)
+            .unwrap_or_else(|e| panic!("{path}: under BitLocker: {e}"));
         // And a range of free space (the end of the volume) is refused.
         let end = fs.geo.volume_bytes;
         assert!(fs.check_reserved_in_use(&[end - 65_536..end]).is_err());

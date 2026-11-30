@@ -86,6 +86,13 @@ fn damaged<T>(r: Result<T>, reason: &'static str) -> Result<T> {
 /// Returns `Err(Error::ReadOnly { reason })` for the first thing that is not,
 /// and another error only when a read fails.
 pub fn preflight(fs: &Ntfs) -> Result<()> {
+    preflight_with(fs, false)
+}
+
+/// [`preflight`], with the backup boot sector BitLocker leaves (all `0x57`)
+/// accepted when `under_bitlocker` is true: only the caller knows the volume
+/// is the decrypted view of a BitLocker volume.
+fn preflight_with(fs: &Ntfs, under_bitlocker: bool) -> Result<()> {
     layout(fs)?;
     version_and_flags(fs)?;
     system_files_present(fs)?;
@@ -97,7 +104,7 @@ pub fn preflight(fs: &Ntfs) -> Result<()> {
         return Err(refuse(HIBERNATED));
     }
     mirror_matches(fs)?;
-    backup_boot_sector_matches(fs)?;
+    backup_boot_sector_matches(fs, under_bitlocker)?;
     bitmap_covers_system_files(fs)?;
     mft_bitmap_covers_used_records(fs)?;
     Ok(())
@@ -108,6 +115,17 @@ impl Ntfs {
     /// [`preflight`]. Reads only.
     pub fn check_writable(&self) -> Result<()> {
         preflight(self)
+    }
+
+    /// [`Ntfs::check_writable`] for the decrypted view of a BitLocker volume:
+    /// the all-`0x57` backup boot sector BitLocker leaves is accepted, and
+    /// `reserved` (the byte ranges BitLocker owns, from
+    /// `BitLocker::reserved_ranges`) must be marked used in `$Bitmap`
+    /// ([`Ntfs::check_reserved_in_use`]). One call, so neither check can be
+    /// left out. [`Ntfs::check_writable`] refuses that backup sector.
+    pub fn check_writable_under_bitlocker(&self, reserved: &[std::ops::Range<u64>]) -> Result<()> {
+        preflight_with(self, true)?;
+        self.check_reserved_in_use(reserved)
     }
 }
 
@@ -300,14 +318,15 @@ fn mirror_matches(fs: &Ntfs) -> Result<()> {
 /// What BitLocker leaves in the last sector of a volume it encrypts, where
 /// the backup boot sector was: every byte `0x57` (`W`). Measured on volumes
 /// Windows encrypted (all four methods); chkdsk accepts them, so the writer
-/// does too. Only BitLocker volumes were measured; no other volume was seen
-/// with it.
+/// does too, but only when the caller says the volume is under BitLocker
+/// (Julian, e1130070942521): no other volume was measured with it, so a plain
+/// volume with that last sector stays read-only.
 const BITLOCKER_BACKUP_FILL: u8 = 0x57;
 
-fn backup_boot_sector_matches(fs: &Ntfs) -> Result<()> {
+fn backup_boot_sector_matches(fs: &Ntfs, under_bitlocker: bool) -> Result<()> {
     let mut sector = [0u8; boot::BOOT_LEN];
     fs.source.read_at(fs.geo.volume_bytes, &mut sector)?;
-    if sector.iter().all(|&b| b == BITLOCKER_BACKUP_FILL) {
+    if under_bitlocker && sector.iter().all(|&b| b == BITLOCKER_BACKUP_FILL) {
         return Ok(());
     }
     match boot::parse(&sector) {
