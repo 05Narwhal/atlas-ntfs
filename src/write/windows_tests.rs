@@ -256,11 +256,55 @@ fn write_the_n5_tree_into_copies_of_windows_bases() {
         drop(file);
         let whole = Arc::new(atlas_fs_core::io::file::FileTarget::open(&dst).expect("opens"));
         let part = Arc::new(WritableSlice::new(whole, at as u64, len).expect("slice"));
-        let fs = mount_writable(part, super::engine::WriteOptions::default())
+        let fs = mount_writable(part.clone(), super::engine::WriteOptions::default())
             .expect("a Windows volume mounts for writing");
         let cs = u64::from(fs.reader.read().unwrap().geo.cluster_size);
-        let files = super::data_tests::n5_tree(&fs, cs);
+        let mut files = super::data_tests::n5_tree(&fs, cs);
+        // Into the compressed folder Windows made: its index root is rewritten
+        // by the first item added, which must keep its compressed flag.
+        if let Some(comp) = fs.lookup(fs.root(), "comp").unwrap() {
+            let text: Vec<u8> = b"added to a Windows-made compressed folder. "
+                .iter()
+                .cycle()
+                .take(120 * 1024)
+                .copied()
+                .collect();
+            fs.create_file(
+                comp,
+                "added.txt",
+                &mut &text[..],
+                text.len() as u64,
+                &NewTimes::default(),
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .unwrap();
+            files.push(super::data_tests::Expected {
+                path: "comp/added.txt".into(),
+                bytes: text.clone(),
+                attributes: vec!["Compressed"],
+            });
+            let sub = fs
+                .create_dir(comp, "added-sub", &NewTimes::default())
+                .unwrap();
+            fs.create_file(
+                sub,
+                "inner.txt",
+                &mut &text[..],
+                text.len() as u64,
+                &NewTimes::default(),
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .unwrap();
+            files.push(super::data_tests::Expected {
+                path: "comp/added-sub/inner.txt".into(),
+                bytes: text,
+                attributes: vec!["Compressed"],
+            });
+        }
         fs.close().unwrap();
+        // Our checker first: nothing goes to Julian's elevated run unchecked.
+        let report = crate::check::check(part);
+        assert!(report.is_clean(), "{base}: {:?}", report.problems);
         let entries: Vec<String> = files
             .iter()
             .map(|f| {
@@ -288,7 +332,5 @@ fn write_the_n5_tree_into_copies_of_windows_bases() {
     ")
         );
         std::fs::write(dst.with_extension("expect.json"), json).unwrap();
-        let src = atlas_fs_core::io::file::FileSource::open(&dst).unwrap();
-        let _ = src;
     }
 }
