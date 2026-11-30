@@ -1080,8 +1080,21 @@ impl Vol {
             if loaded.prio == P_MODIFIED {
                 loaded.prio = prio;
             }
+            // A compressed folder says so on its index root: keep the flags
+            // the attributes already have.
+            let keep = |rec: &Rec, ty: u32| rec.find(ty, &i30).map_or(0, |a| a.flags);
             if let Some(root) = ch.root {
-                set_resident(rec, attr::INDEX_ROOT, "$I30", root)?;
+                let flags = keep(rec, attr::INDEX_ROOT);
+                set_attr(
+                    rec,
+                    attr::INDEX_ROOT,
+                    "$I30",
+                    flags,
+                    Value::Resident {
+                        data: root,
+                        indexed: 0,
+                    },
+                )?;
             }
             // `$INDEX_ALLOCATION`: grown to cover every block.
             let need_bytes = ch.blocks_total.saturating_mul(bs);
@@ -1097,11 +1110,12 @@ impl Vol {
             }
             if need > have || need_bytes > cur_real || (ch.blocks_total > 0 && !had_attr) {
                 let attr_runs = runs.clone();
+                let flags = keep(rec, attr::INDEX_ALLOCATION);
                 set_attr(
                     rec,
                     attr::INDEX_ALLOCATION,
                     "$I30",
-                    0,
+                    flags,
                     Value::NonResident(NonRes::new(
                         attr_runs,
                         clusters_of(&runs).saturating_mul(cs),

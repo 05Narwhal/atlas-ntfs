@@ -381,6 +381,10 @@ fn check_inner(
         }
         let _ = dos::DOS;
     }
+    // The data attributes: sizes, units, and the flags the names repeat.
+    for (n, f) in &files {
+        check_data(r, *n, &f.rec, cs);
+    }
     // The volume: flags, log, mirror, backup boot sector.
     if let Err(e) = crate::write::volume::mirror_matches(&fs) {
         r.add(Kind::Leak, format!("$MFTMirr is out of step: {e}"));
@@ -406,4 +410,236 @@ fn check_inner(
         );
     }
     Ok(())
+}
+
+/// The compressed and sparse invariants of one record's attributes (design
+/// §6.4, §6.5): the sizes the runs imply, whole units, the shape of every
+/// compressed unit, and the flags the record and its names repeat.
+fn check_data(r: &mut CheckReport, n: u64, rec: &Rec, cs: u64) {
+    let unit_flags = attr::FLAG_COMPRESSED | 0x8000;
+    for a in &rec.attrs {
+        let Value::NonResident(nr) = &a.value else {
+            continue;
+        };
+        let covered = nr.clusters().saturating_mul(cs);
+        let kept: u64 = nr
+            .runs
+            .iter()
+            .filter(|x| x.lcn.is_some())
+            .fold(0u64, |t, x| t.saturating_add(x.len))
+            .saturating_mul(cs);
+        let what = format!("record {n} attribute {:#x}", a.ty);
+        if nr.start_vcn == 0 && nr.init > nr.real {
+            r.add(
+                Kind::Corrupt,
+                format!("{what}: initialized size is past the data size"),
+            );
+        }
+        if a.flags & unit_flags == 0 {
+            if nr.start_vcn == 0 && nr.compressed.is_some_and(|c| c != 0) {
+                r.add(
+                    Kind::Orphan,
+                    format!("{what}: has a compressed size but no flag"),
+                );
+            }
+            continue;
+        }
+        if nr.start_vcn != 0 {
+            continue;
+        }
+        // A sparse stream on clusters bigger than 4 KiB has exponent 0 (one
+        // cluster), as Windows writes it.
+        if nr.unit_shift == 0 && a.flags & attr::FLAG_COMPRESSED != 0 {
+            r.add(
+                Kind::Corrupt,
+                format!("{what}: compressed or sparse without a unit"),
+            );
+            continue;
+        }
+        let unit = 1u64.checked_shl(u32::from(nr.unit_shift)).unwrap_or(0);
+        if unit == 0 || nr.clusters().checked_rem(unit) != Some(0) {
+            r.add(
+                Kind::Corrupt,
+                format!("{what}: the runs do not cover whole units"),
+            );
+        }
+        if nr.allocated != covered {
+            r.add(
+                Kind::Corrupt,
+                format!(
+                    "{what}: allocated size {} but the runs cover {covered}",
+                    nr.allocated
+                ),
+            );
+        }
+        if nr.compressed != Some(kept) {
+            r.add(
+                Kind::Corrupt,
+                format!(
+                    "{what}: compressed size {:?} but {kept} bytes have clusters",
+                    nr.compressed
+                ),
+            );
+        }
+        if nr.real > covered {
+            r.add(Kind::Corrupt, format!("{what}: data size is past the runs"));
+        }
+        if a.flags & attr::FLAG_COMPRESSED != 0 && unit > 0 {
+            // Per unit: the clusters that have a location come first.
+            let mut vcn = 0u64;
+            let mut seen_hole = false;
+            for x in &nr.runs {
+                let mut at = x.vcn;
+                let end = x.vcn.saturating_add(x.len);
+                if x.vcn != vcn {
+                    r.add(
+                        Kind::Corrupt,
+                        format!("{what}: the runs are not contiguous"),
+                    );
+                    break;
+                }
+                while at < end {
+                    if at.checked_rem(unit) == Some(0) {
+                        seen_hole = false;
+                    }
+                    let next = at
+                        .checked_div(unit)
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                        .saturating_mul(unit)
+                        .min(end);
+                    if x.lcn.is_none() {
+                        seen_hole = true;
+                    } else if seen_hole {
+                        r.add(
+                            Kind::Corrupt,
+                            format!("{what}: clusters follow a hole inside a compression unit"),
+                        );
+                        return;
+                    }
+                    at = next;
+                }
+                vcn = end;
+            }
+        }
+    }
+    // The flags of the record and of its names agree with the data.
+    let si = crate::write::ops::si_attributes(rec);
+    let names = crate::write::links::names_of(rec).unwrap_or_default();
+    let unnamed = rec
+        .attrs
+        .iter()
+        .find(|a| a.ty == attr::DATA && a.name.is_empty());
+    if let (Some(si), Some(d)) = (si, unnamed) {
+        if d.flags & attr::FLAG_COMPRESSED != 0 && si & 0x800 == 0 {
+            r.add(
+                Kind::Orphan,
+                format!("record {n} has compressed data but no compressed attribute"),
+            );
+        }
+        if d.flags & 0x8000 != 0 && si & 0x200 == 0 {
+            r.add(
+                Kind::Orphan,
+                format!("record {n} has sparse data but no sparse attribute"),
+            );
+        }
+        for (_, v) in &names {
+            if v.attrs & 0x800 != si & 0x800 || v.attrs & 0x200 != si & 0x200 {
+                r.add(
+                    Kind::Orphan,
+                    format!("record {n}: a name's attributes differ from the record's"),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runs::Run;
+    use crate::write::record::{Attr, NonRes};
+
+    const CS: u64 = 1024;
+
+    fn run(vcn: u64, len: u64, lcn: Option<u64>) -> Run {
+        Run { vcn, len, lcn }
+    }
+
+    /// A record with one compressed `$DATA`.
+    fn rec(flags: u16, runs: Vec<Run>, allocated: u64, compressed: Option<u64>) -> Rec {
+        let mut body = NonRes::new(runs, allocated, 100, 100);
+        body.compressed = compressed;
+        body.unit_shift = 4;
+        let mut a = Attr::non_resident(attr::DATA, "", body);
+        a.flags = flags;
+        let mut r = Rec::new(30, 1, 0);
+        r.add(a).unwrap();
+        r
+    }
+
+    fn problems(rec: &Rec) -> Vec<String> {
+        let mut r = CheckReport::default();
+        check_data(&mut r, 30, rec, CS);
+        r.problems.into_iter().map(|p| p.text).collect()
+    }
+
+    #[test]
+    fn a_well_formed_compressed_stream_is_clean() {
+        // Unit 0 packed into 3 clusters, unit 1 a hole, unit 2 raw.
+        let runs = vec![
+            run(0, 3, Some(100)),
+            run(3, 13, None),
+            run(16, 16, None),
+            run(32, 16, Some(200)),
+        ];
+        let ok = rec(attr::FLAG_COMPRESSED, runs, 48 * CS, Some(19 * CS));
+        assert_eq!(problems(&ok), Vec::<String>::new());
+    }
+
+    #[test]
+    fn each_broken_invariant_is_reported() {
+        let runs = || {
+            vec![
+                run(0, 3, Some(100)),
+                run(3, 13, None),
+                run(16, 16, Some(200)),
+            ]
+        };
+        let good = |a: u64, c: u64| rec(attr::FLAG_COMPRESSED, runs(), a, Some(c));
+        assert!(problems(&good(32 * CS, 19 * CS)).is_empty());
+        assert!(problems(&good(16 * CS, 19 * CS))[0].contains("allocated size"));
+        assert!(problems(&good(32 * CS, 3 * CS))[0].contains("compressed size"));
+        // A unit that is not whole.
+        let short = rec(
+            attr::FLAG_COMPRESSED,
+            vec![run(0, 3, Some(100)), run(3, 10, None)],
+            13 * CS,
+            Some(3 * CS),
+        );
+        assert!(problems(&short).iter().any(|p| p.contains("whole units")));
+        // Clusters after a hole inside a unit.
+        let bad = rec(
+            attr::FLAG_COMPRESSED,
+            vec![run(0, 2, Some(100)), run(2, 2, None), run(4, 12, Some(300))],
+            16 * CS,
+            Some(14 * CS),
+        );
+        assert!(
+            problems(&bad).iter().any(|p| p.contains("follow a hole")),
+            "{:?}",
+            problems(&bad)
+        );
+        // No unit exponent.
+        let mut none = good(32 * CS, 19 * CS);
+        for a in &mut none.attrs {
+            if let Value::NonResident(n) = &mut a.value {
+                n.unit_shift = 0;
+            }
+        }
+        assert!(problems(&none)[0].contains("without a unit"));
+        // A compressed size on a plain attribute.
+        let plain = rec(0, vec![run(0, 4, Some(9))], 4 * CS, Some(4 * CS));
+        assert!(problems(&plain)[0].contains("no flag"));
+    }
 }

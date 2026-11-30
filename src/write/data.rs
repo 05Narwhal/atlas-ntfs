@@ -31,10 +31,22 @@ use crate::attr::FLAG_COMPRESSED;
 use crate::runs::Run;
 use atlas_fs_core::error::{Error, IoContext, Result};
 
-/// Clusters in a compression unit (exponent 4).
+/// Clusters in a compression unit (exponent 4): what compressed files use,
+/// and sparse files on clusters of 4 KiB or less.
 pub(crate) const UNIT_CLUSTERS: u64 = 16;
-/// The exponent written to the attribute header.
+/// The exponent written to the attribute header for [`UNIT_CLUSTERS`].
 pub(crate) const UNIT_SHIFT: u8 = 4;
+
+/// The unit of a sparse stream: 16 clusters, or one cluster when they are
+/// bigger than 4 KiB (the `$UsnJrnl:$J` of Windows' 64 KiB-cluster volumes
+/// has exponent 0, measured).
+pub(crate) fn sparse_unit(cs: u64) -> (u64, u8) {
+    if cs <= MAX_COMPRESS_CLUSTER {
+        (UNIT_CLUSTERS, UNIT_SHIFT)
+    } else {
+        (1, 0)
+    }
+}
 /// The attribute flag of a sparse stream.
 pub(crate) const FLAG_SPARSE: u16 = 0x8000;
 /// Compression needs clusters of at most this many bytes (Windows' rule).
@@ -358,9 +370,15 @@ impl Vol {
             }
             return Ok(Stored::resident(buf));
         }
-        let unit_bytes = self.cs.saturating_mul(UNIT_CLUSTERS);
+        let compress = opts.compress && self.cs <= MAX_COMPRESS_CLUSTER;
+        let unit_clusters = if compress {
+            UNIT_CLUSTERS
+        } else {
+            sparse_unit(self.cs).0
+        };
+        let unit_bytes = self.cs.saturating_mul(unit_clusters);
         let mut unit_holes = UnitHoles::new(&holes, len, unit_bytes);
-        if opts.compress && self.cs <= MAX_COMPRESS_CLUSTER {
+        if compress {
             self.store_compressed(&mut src, len, &mut unit_holes, progress)
         } else if !unit_holes.is_empty() {
             self.store_sparse(&mut src, len, &mut unit_holes, progress)
@@ -415,7 +433,8 @@ impl Vol {
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<Stored> {
         let cs = self.cs;
-        let ub = cs.saturating_mul(UNIT_CLUSTERS);
+        let (unit, shift) = sparse_unit(cs);
+        let ub = cs.saturating_mul(unit);
         let units = len.div_ceil(ub);
         let mut b = RunBuilder::new();
         let mut done = 0u64;
@@ -425,7 +444,7 @@ impl Vol {
             let e = len.min(a.saturating_add(ub));
             if holes.covers(a, e) {
                 src.skip(e.saturating_sub(a));
-                b.hole(UNIT_CLUSTERS);
+                b.hole(unit);
                 done = done.saturating_add(e.saturating_sub(a));
                 u = u.saturating_add(1);
                 continue;
@@ -450,12 +469,12 @@ impl Vol {
                 b.data(lcn, n);
             }
             // The last span may stop inside a unit: the rest of it is a hole.
-            let covered = v.saturating_mul(UNIT_CLUSTERS);
+            let covered = v.saturating_mul(unit);
             let have = b.vcn;
             b.hole(covered.saturating_sub(have));
             u = v;
         }
-        Ok(Stored::units(b, units, cs, len, FLAG_SPARSE))
+        Ok(Stored::units(b, units, unit, shift, cs, len, FLAG_SPARSE))
     }
 
     /// A compressed file (design §6.4): units are read in batches, compressed
@@ -535,7 +554,15 @@ impl Vol {
                 return Err(Error::Cancelled);
             }
         }
-        Ok(Stored::units(b, units, cs, len, FLAG_COMPRESSED))
+        Ok(Stored::units(
+            b,
+            units,
+            UNIT_CLUSTERS,
+            UNIT_SHIFT,
+            cs,
+            len,
+            FLAG_COMPRESSED,
+        ))
     }
 }
 
@@ -570,15 +597,23 @@ impl Stored {
         }
     }
 
-    fn units(b: RunBuilder, units: u64, cs: u64, len: u64, flags: u16) -> Self {
+    fn units(
+        b: RunBuilder,
+        units: u64,
+        unit: u64,
+        unit_shift: u8,
+        cs: u64,
+        len: u64,
+        flags: u16,
+    ) -> Self {
         Self {
             runs: b.runs,
             resident: None,
             len,
-            coverage: units.saturating_mul(UNIT_CLUSTERS).saturating_mul(cs),
+            coverage: units.saturating_mul(unit).saturating_mul(cs),
             kept: b.kept.saturating_mul(cs),
             flags,
-            unit_shift: UNIT_SHIFT,
+            unit_shift,
         }
     }
 

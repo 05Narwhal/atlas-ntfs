@@ -44,3 +44,5 @@ mod measure_tests;
 mod placement_tests;
 #[cfg(test)]
 mod volume_tests;
+#[cfg(test)]
+mod windows_tests;

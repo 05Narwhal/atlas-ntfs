@@ -235,7 +235,15 @@ impl Attr {
                 let runs_off = align8(header.saturating_add(self.name_bytes()));
                 let pairs = crate::write::runs::encode(&n.runs)?;
                 put(&mut a, 8, &[1]);
-                put(&mut a, 0x0A, &le16(header));
+                // Windows writes 0 as the name offset of an unnamed compressed
+                // or sparse attribute (measured on `text.txt` of
+                // `compressed-folder.vhd`).
+                let name_at = if self.name.is_empty() && n.compressed.is_some() {
+                    0
+                } else {
+                    header
+                };
+                put(&mut a, 0x0A, &le16(name_at));
                 put(&mut a, 0x10, &n.start_vcn.to_le_bytes());
                 put(&mut a, 0x18, &n.last_vcn().to_le_bytes());
                 put(&mut a, 0x20, &le16(runs_off));
@@ -558,8 +566,10 @@ fn parse_attr(a: &[u8], loc: Location) -> Result<Attr> {
             allocated: u64_at(a, 0x28)?,
             real: u64_at(a, 0x30)?,
             init: u64_at(a, 0x38)?,
+            // The size is there for a compressed or sparse attribute (a named
+            // plain one can have the same runs offset).
             compressed: if runs_off >= NONRES_HEADER_COMPRESSED
-                && name_off >= NONRES_HEADER_COMPRESSED
+                && flags & (crate::attr::FLAG_COMPRESSED | 0x8000) != 0
             {
                 Some(u64_at(a, 0x40)?)
             } else {
