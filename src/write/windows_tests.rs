@@ -334,3 +334,268 @@ fn write_the_n5_tree_into_copies_of_windows_bases() {
         std::fs::write(dst.with_extension("expect.json"), json).unwrap();
     }
 }
+
+/// Unit N6: operations on in-memory copies of the Windows-made journal and
+/// quota volumes. The journal passes its maximum size (a trim); the checker,
+/// including the journal invariants, is clean after every stage.
+///
+/// `Y3_N6_VHDS=<usn-on.vhd;quota-on.vhd> cargo test --lib windows_journal --
+/// --ignored --nocapture`.
+#[test]
+#[ignore = "needs Windows-made VHDs: set Y3_N6_VHDS"]
+#[allow(clippy::print_stdout)]
+fn windows_journal_and_quota_take_our_writes() {
+    let Ok(list) = std::env::var("Y3_N6_VHDS") else {
+        return;
+    };
+    for path in list.split(';').filter(|p| !p.is_empty()) {
+        let bytes = partition(path);
+        let before = crate::check::check(Arc::new(MemSource::new(bytes.clone())));
+        println!("=== {path}: before {:?}", before.problems);
+        let t = Arc::new(MemTarget::new(bytes));
+        let fs = mount_writable(t.clone(), opts()).expect("a Windows volume mounts for writing");
+        let go = &mut |_: u64| ControlFlow::Continue(());
+        if path.contains("quota") {
+            // This root has no security id (S2 owns inheritance): no creates.
+            let q = fs.lookup(fs.root(), "q.txt").unwrap().expect("q.txt");
+            // Windows' own file carries its last USN in the standard
+            // information (the close record of its create, measured: 144).
+            let l = fs.lock().load_file(q.0).unwrap();
+            let Some(super::record::Value::Resident { data, .. }) = l
+                .rec
+                .find(attr::STANDARD_INFORMATION, &[])
+                .map(|a| &a.value)
+            else {
+                panic!("no standard information");
+            };
+            assert_eq!(
+                u64::from_le_bytes(data[0x40..0x48].try_into().unwrap()),
+                144
+            );
+            fs.rename(q, fs.root(), "q2.txt").unwrap();
+            fs.overwrite(q, &mut &b"quota"[..], 5, &NewTimes::default(), go)
+                .unwrap();
+            fs.close().unwrap();
+            let after = crate::check::check(Arc::new(MemSource::new(t.snapshot())));
+            assert_eq!(
+                after.problems.len(),
+                before.problems.len(),
+                "{:?}",
+                after.problems
+            );
+            let flags = fs.lock().quota.map(|_| ());
+            assert!(flags.is_some(), "tracking is on");
+            continue;
+        }
+        let f = fs
+            .create_file(
+                fs.root(),
+                "n6.txt",
+                &mut &b"hello"[..],
+                5,
+                &NewTimes::default(),
+                go,
+            )
+            .unwrap();
+        fs.rename(f, fs.root(), "n6-renamed.txt").unwrap();
+        fs.overwrite(f, &mut &b"hello world"[..], 11, &NewTimes::default(), go)
+            .unwrap();
+        // Past 1 MiB + one delta of records: the front is trimmed.
+        for i in 0..4000 {
+            let g = fs
+                .create_file(
+                    fs.root(),
+                    &format!("churn-{i}.txt"),
+                    &mut &b"x"[..],
+                    1,
+                    &NewTimes::default(),
+                    go,
+                )
+                .unwrap();
+            fs.remove(g).unwrap();
+        }
+        fs.close().unwrap();
+        let after = crate::check::check(Arc::new(MemSource::new(t.snapshot())));
+        println!("after: {:?}", after.problems);
+        assert_eq!(
+            after.problems.len(),
+            before.problems.len(),
+            "{:?}",
+            after.problems
+        );
+        let jn = fs.lock().usn.expect("a journal");
+        let l = fs.lock().load_file(jn).unwrap();
+        let cs = fs.lock().cs;
+        let meta = super::usn::read_meta(&l.rec, cs).unwrap();
+        println!("journal: {meta:?}");
+        assert!(meta.lowest > 0, "the journal was trimmed");
+        assert!(meta.end - meta.lowest <= meta.max + meta.delta);
+    }
+}
+
+/// Copies `usn-on` and `quota-on` into the chkdsk queue and writes unit N6's
+/// operations into the copies: a trimmed journal with a few kept operations
+/// at its end, and the quota out-of-date flag. `Y3_N3_BASES=<bases dir>
+/// Y3_N3_QUEUE=<queue dir>`.
+#[test]
+#[ignore = "needs the Windows-made bases: set Y3_N3_BASES and Y3_N3_QUEUE"]
+fn write_the_n6_images_into_copies_of_windows_bases() {
+    let (Ok(bases), Ok(queue)) = (std::env::var("Y3_N3_BASES"), std::env::var("Y3_N3_QUEUE"))
+    else {
+        return;
+    };
+    for (base, churn) in [("usn-on", 4000), ("quota-on", 0)] {
+        let src = std::path::Path::new(&bases).join(format!("{base}.vhd"));
+        let dst = std::path::Path::new(&queue).join(format!("n6-{base}.vhd"));
+        let mut file = std::fs::read(&src).expect("reads the base");
+        let at = (0..file.len().min(16 << 20) / 512)
+            .map(|i| i * 512)
+            .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))
+            .expect("an NTFS boot sector");
+        let sectors = u64::from_le_bytes(file[at + 0x28..at + 0x30].try_into().unwrap());
+        let bps = u64::from(u16::from_le_bytes(
+            file[at + 0x0B..at + 0x0D].try_into().unwrap(),
+        ));
+        let len = usize::try_from((sectors + 1) * bps).unwrap();
+        let t = Arc::new(MemTarget::new(file[at..at + len].to_vec()));
+        let fs = mount_writable(t.clone(), super::engine::WriteOptions::default())
+            .expect("a Windows volume mounts for writing");
+        let go = &mut |_: u64| ControlFlow::Continue(());
+        for i in 0..churn {
+            let g = fs
+                .create_file(
+                    fs.root(),
+                    &format!("churn-{i}.txt"),
+                    &mut &b"x"[..],
+                    1,
+                    &NewTimes::default(),
+                    go,
+                )
+                .unwrap();
+            fs.remove(g).unwrap();
+        }
+        if base == "quota-on" {
+            let q = fs.lookup(fs.root(), "q.txt").unwrap().expect("q.txt");
+            fs.rename(q, fs.root(), "q2.txt").unwrap();
+            fs.overwrite(q, &mut &b"quota"[..], 5, &NewTimes::default(), go)
+                .unwrap();
+            fs.close().unwrap();
+            let report = crate::check::check(t.clone());
+            assert!(report.is_clean(), "{base}: {:?}", report.problems);
+            file[at..at + len].copy_from_slice(&t.snapshot());
+            std::fs::write(&dst, &file).expect("writes the queue image");
+            let json = format!(
+                "{{
+  \"name\": \"n6-{base}\",
+  \"unit\": \"N6\",
+  \"note\": \"written by atlas-ntfs into a copy of {base}: q.txt renamed to q2.txt and overwritten; the quota out-of-date flag is set, so Windows rebuilds the usage\",
+  \"files\": [
+    {{ \"path\": \"q2.txt\", \"size\": 5, \"sha256\": \"{}\", \"attributes\": [] }}
+  ],
+  \"usn\": [ \"Data overwrite\", \"Close\" ]
+}}
+",
+                sha(b"quota")
+            );
+            std::fs::write(dst.with_extension("expect.json"), json).unwrap();
+            continue;
+        }
+        let kept = b"kept after the trim: the journal has this create, extend, close";
+        let k = fs
+            .create_file(
+                fs.root(),
+                "kept.txt",
+                &mut &kept[..],
+                kept.len() as u64,
+                &NewTimes::default(),
+                go,
+            )
+            .unwrap();
+        let gone = fs
+            .create_file(
+                fs.root(),
+                "gone.txt",
+                &mut &b"g"[..],
+                1,
+                &NewTimes::default(),
+                go,
+            )
+            .unwrap();
+        fs.remove(gone).unwrap();
+        let _ = k;
+        fs.close().unwrap();
+        let report = crate::check::check(t.clone());
+        assert!(report.is_clean(), "{base}: {:?}", report.problems);
+        file[at..at + len].copy_from_slice(&t.snapshot());
+        std::fs::write(&dst, &file).expect("writes the queue image");
+        let json = format!(
+            "{{
+  \"name\": \"n6-{base}\",
+  \"unit\": \"N6\",
+  \"note\": \"written by atlas-ntfs write::usn into a copy of {base}: {churn} creates and removes, then kept.txt created and gone.txt created and removed; the journal records are ours\",
+  \"files\": [
+    {{ \"path\": \"kept.txt\", \"size\": {}, \"sha256\": \"{}\", \"attributes\": [] }}
+  ],
+  \"usn\": [ \"File create\", \"File delete\", \"Data extend\", \"Close\" ]
+}}
+",
+            kept.len(),
+            sha(kept)
+        );
+        std::fs::write(dst.with_extension("expect.json"), json).unwrap();
+    }
+}
+
+/// Every Windows-made base with a plain NTFS boot sector mounts for writing
+/// (the journal and quota probes included), takes a create and a remove where
+/// the root has a security id, closes, and the checker finds no new problem.
+///
+/// `Y3_N6_VHDS=<every .vhd but the BitLocker ones, ';' between>`.
+#[test]
+#[ignore = "needs Windows-made VHDs: set Y3_N6_VHDS"]
+#[allow(clippy::print_stdout)]
+fn every_windows_base_mounts_writable_with_the_journal_probes() {
+    let Ok(list) = std::env::var("Y3_N6_VHDS") else {
+        return;
+    };
+    for path in list.split(';').filter(|p| !p.is_empty()) {
+        let bytes = partition(path);
+        let before = crate::check::check(Arc::new(MemSource::new(bytes.clone())));
+        let t = Arc::new(MemTarget::new(bytes));
+        let fs = mount_writable(t.clone(), opts())
+            .unwrap_or_else(|e| panic!("{path} must mount for writing: {e}"));
+        let journal = fs.lock().usn.is_some();
+        let quota = fs.lock().quota.is_some();
+        let go = &mut |_: u64| ControlFlow::Continue(());
+        let made = fs.create_file(
+            fs.root(),
+            "n6-probe.txt",
+            &mut &b"p"[..],
+            1,
+            &NewTimes::default(),
+            go,
+        );
+        let created = match made {
+            Ok(g) => {
+                fs.remove(g).unwrap();
+                true
+            }
+            Err(e) => {
+                println!("{path}: no create ({e})");
+                false
+            }
+        };
+        fs.close().unwrap();
+        let after = crate::check::check(Arc::new(MemSource::new(t.snapshot())));
+        println!(
+            "{path}: journal {journal}, quota {quota}, created {created}: {:?}",
+            after.problems
+        );
+        assert_eq!(
+            after.problems.len(),
+            before.problems.len(),
+            "{path}: {:?}",
+            after.problems
+        );
+    }
+}

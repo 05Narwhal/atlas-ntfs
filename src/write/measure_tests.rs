@@ -373,3 +373,118 @@ fn dump_raw_record() {
         println!("{:04x}: {:02x?}", first + i * 16, c);
     }
 }
+
+/// N6: dumps `$Extend\$UsnJrnl` (`$Max`, `$J` runs and flags, the first records) and
+/// `$Quota` (its attributes and index roots) of the VHDs in `Y3_N6_VHDS`.
+#[test]
+#[ignore = "needs Windows-made VHDs: set Y3_N6_VHDS"]
+#[allow(clippy::print_stdout)]
+fn dump_usn_and_quota() {
+    let Ok(list) = std::env::var("Y3_N6_VHDS") else {
+        return;
+    };
+    for path in list.split(';').filter(|p| !p.is_empty()) {
+        let file = std::fs::read(path).expect("the VHD reads");
+        let at = (0..file.len().min(16 << 20) / 512)
+            .map(|i| i * 512)
+            .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))
+            .expect("an NTFS boot sector");
+        let fs = crate::mount(Arc::new(MemSource::new(file[at..].to_vec()))).expect("mounts");
+        println!("=== {path}");
+        for (name, rec) in super::volume::extend_children_for_tests(&fs).unwrap() {
+            if name != "$UsnJrnl" && name != "$Quota" {
+                continue;
+            }
+            let (buf, h) = fs.ctx().record(rec).unwrap();
+            println!(
+                "{name} record {rec}: seq {} links {} flags {:#x} used {}",
+                u16::from_le_bytes([buf[0x10], buf[0x11]]),
+                u16::from_le_bytes([buf[0x12], buf[0x13]]),
+                h.flags,
+                h.used
+            );
+            for a in fs.ctx().attributes(rec).unwrap() {
+                let shown: String = a
+                    .name
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| char::from_u32(u32::from(u16::from_le_bytes(*c))).unwrap_or('?'))
+                    .collect();
+                match &a.body {
+                    RawBody::Resident(v) => {
+                        println!(
+                            "  attr {:#x} {shown} flags {:#x} resident {} bytes: {:02x?}",
+                            a.ty,
+                            a.flags,
+                            v.len(),
+                            &v[..v.len().min(160)]
+                        );
+                    }
+                    RawBody::NonResident(fd) => {
+                        println!(
+                            "  attr {:#x} {shown} flags {:#x} non-resident len {} runs {:?}",
+                            a.ty,
+                            a.flags,
+                            fd.len(),
+                            fd.runs().runs()
+                        );
+                        if shown == "$J" {
+                            let total = fd.len();
+                            let mut pos = 0u64;
+                            let mut shown_n = 0;
+                            let mut page = vec![0u8; 4096];
+                            let avail = |p: u64| (total - p).min(4096) as usize;
+                            while pos < total && shown_n < 24 {
+                                page.fill(0);
+                                let n = avail(pos);
+                                if fd.read_at(pos, &mut page[..n]).is_err()
+                                    || page.iter().all(|&b| b == 0)
+                                {
+                                    pos += 4096;
+                                    continue;
+                                }
+                                let mut o = 0usize;
+                                while o + 60 <= 4096 {
+                                    let len = u32::from_le_bytes(page[o..o + 4].try_into().unwrap())
+                                        as usize;
+                                    if len == 0 || o + len > 4096 {
+                                        break;
+                                    }
+                                    let r = &page[o..o + len];
+                                    println!(
+                                        "    @{} len {len} v{}.{} frn {:#x} parent {:#x} usn {} time {} reason {:#x} src {:#x} sec {} attrs {:#x} nameLen {} nameOff {} name {:?}",
+                                        pos + o as u64,
+                                        u16::from_le_bytes(r[4..6].try_into().unwrap()),
+                                        u16::from_le_bytes(r[6..8].try_into().unwrap()),
+                                        u64::from_le_bytes(r[8..16].try_into().unwrap()),
+                                        u64::from_le_bytes(r[16..24].try_into().unwrap()),
+                                        u64::from_le_bytes(r[24..32].try_into().unwrap()),
+                                        u64::from_le_bytes(r[32..40].try_into().unwrap()),
+                                        u32::from_le_bytes(r[40..44].try_into().unwrap()),
+                                        u32::from_le_bytes(r[44..48].try_into().unwrap()),
+                                        u32::from_le_bytes(r[48..52].try_into().unwrap()),
+                                        u32::from_le_bytes(r[52..56].try_into().unwrap()),
+                                        u16::from_le_bytes(r[56..58].try_into().unwrap()),
+                                        u16::from_le_bytes(r[58..60].try_into().unwrap()),
+                                        String::from_utf16_lossy(
+                                            &r[60..len]
+                                                .as_chunks::<2>()
+                                                .0
+                                                .iter()
+                                                .map(|c| u16::from_le_bytes(*c))
+                                                .collect::<Vec<_>>()
+                                        ),
+                                    );
+                                    shown_n += 1;
+                                    o += len.next_multiple_of(8);
+                                }
+                                pos += 4096;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

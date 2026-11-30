@@ -26,6 +26,7 @@ pub mod ops;
 pub mod record;
 pub mod runs;
 pub mod stream;
+pub(crate) mod usn;
 pub mod volume;
 
 pub use engine::{NtfsWrite, WriteOptions, mount_writable};
@@ -35,13 +36,15 @@ mod data_tests;
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 #[cfg(test)]
 mod index_tests;
 #[cfg(test)]
 mod measure_tests;
 #[cfg(test)]
 mod placement_tests;
+#[cfg(test)]
+mod usn_tests;
 #[cfg(test)]
 mod volume_tests;
 #[cfg(test)]

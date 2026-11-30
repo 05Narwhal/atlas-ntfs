@@ -65,3 +65,82 @@ fn mount_seeds_are_valid_and_small() {
         assert!(volume.read_dir(volume.root()).is_ok(), "{name}");
     }
 }
+
+/// The seeds of the writer target: a script (two length bytes, then three
+/// bytes a step) and a volume with a journal, with quota tracking, and plain.
+fn write_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    use super::write::fixture::Fixture;
+    // create, folder, create in it, rename, overwrite, attributes, remove.
+    let script: Vec<u8> = [
+        [0u8, 0, 11],
+        [1, 0, 3],
+        [0, 1, 7],
+        [3, 2, 1],
+        [4, 1, 90],
+        [5, 1, 1],
+        [2, 1, 0],
+        [0, 0, 200],
+    ]
+    .concat();
+    let mut out = Vec::new();
+    let fixtures = [
+        (
+            "ntfs-write-journal",
+            Fixture {
+                nonres_mft_bitmap: true,
+                journal: Some((16_384, 16_384)),
+                ..Fixture::default()
+            },
+        ),
+        (
+            "ntfs-write-quota",
+            Fixture {
+                nonres_mft_bitmap: true,
+                quota: Some(0x71),
+                ..Fixture::default()
+            },
+        ),
+        (
+            "ntfs-write-plain",
+            Fixture {
+                nonres_mft_bitmap: true,
+                ..Fixture::default()
+            },
+        ),
+    ];
+    for (name, fx) in fixtures {
+        let mut seed = u16::try_from(script.len()).unwrap().to_le_bytes().to_vec();
+        seed.extend_from_slice(&script);
+        seed.extend_from_slice(&fx.build());
+        out.push((name, seed));
+    }
+    out
+}
+
+/// The writer seeds fit the input limit and run to a clean close.
+#[test]
+fn write_seeds_are_valid_and_small() {
+    for (name, seed) in write_seeds() {
+        assert!(seed.len() <= MAX_SEED, "{name}: {} bytes", seed.len());
+        let n = usize::from(u16::from_le_bytes([seed[0], seed[1]]));
+        let image = seed[2 + n..].to_vec();
+        let t = Arc::new(atlas_fs_core::io::block::MemTarget::new(image));
+        let fs = super::write::mount_writable(t, super::write::WriteOptions::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let _ = fs;
+    }
+}
+
+/// Writes the writer seeds into `$ATLAS_FUZZ_SEEDS/ntfs_write`.
+#[test]
+#[ignore = "writes files; run by the fuzz CI job"]
+fn write_writer_fuzz_seeds() {
+    let Some(root) = std::env::var_os("ATLAS_FUZZ_SEEDS") else {
+        return;
+    };
+    let dir = Path::new(&root).join("ntfs_write");
+    fs::create_dir_all(&dir).expect("create seed directory");
+    for (name, seed) in write_seeds() {
+        fs::write(dir.join(name), &seed).expect("write seed");
+    }
+}

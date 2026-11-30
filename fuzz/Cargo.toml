@@ -33,3 +33,10 @@ path = "fuzz_targets/ntfs_security.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ntfs_write"
+path = "fuzz_targets/ntfs_write.rs"
+test = false
+doc = false
+bench = false

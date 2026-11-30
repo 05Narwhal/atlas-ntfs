@@ -39,6 +39,10 @@ const UPCASE_AT: usize = 56 * CLUSTER;
 /// Record numbers.
 const R_REPARSE: usize = 24;
 const R_HIBER: usize = 25;
+const R_USN: usize = 26;
+const R_QUOTA: usize = 27;
+/// `$J` of the journal fixture: 16 clusters from here.
+const J_AT: i64 = 192;
 
 /// What goes into the image.
 #[derive(Clone)]
@@ -72,6 +76,11 @@ pub(crate) struct Fixture {
     pub backup_fill: Option<u8>,
     /// `$MFT:$BITMAP` in its own cluster (the layout Windows writes).
     pub nonres_mft_bitmap: bool,
+    /// A change journal: `(maximum size, allocation delta)` in bytes, `$J`
+    /// with one delta allocated and no records.
+    pub journal: Option<(u64, u64)>,
+    /// Quota tracking: the flags of the defaults entry of `$Quota:$Q`.
+    pub quota: Option<u32>,
 }
 
 pub(crate) fn clean_log() -> Vec<u8> {
@@ -101,6 +110,8 @@ impl Default for Fixture {
             no_backup: false,
             backup_fill: None,
             nonres_mft_bitmap: false,
+            journal: None,
+            quota: None,
         }
     }
 }
@@ -198,6 +209,12 @@ impl Fixture {
         if self.hiberfil.is_some() {
             used_records.push(R_HIBER);
         }
+        if self.journal.is_some() {
+            used_records.push(R_USN);
+        }
+        if self.quota.is_some() {
+            used_records.push(R_QUOTA);
+        }
         let mut mft_bits = vec![0u8; 4];
         for &r in &used_records {
             if !self.clear_records.contains(&r) {
@@ -288,18 +305,29 @@ impl Fixture {
             );
         }
         records[10] = plain(10, &[std_info(0x6), data(128, 56, self.upcase_size, 2)]);
-        let extend_entries = if self.extend_reparse {
-            vec![
-                entry(
-                    u64::try_from(R_REPARSE).unwrap(),
-                    Some(&file_name(11, "$Reparse", 3, 0, dir_attrs | 0x6)),
-                    None,
-                ),
-                entry(0, None, None),
-            ]
-        } else {
-            vec![entry(0, None, None)]
-        };
+        let mut extend_entries = Vec::new();
+        if self.quota.is_some() {
+            extend_entries.push(entry(
+                u64::try_from(R_QUOTA).unwrap(),
+                Some(&file_name(11, "$Quota", 3, 0, 0x6)),
+                None,
+            ));
+        }
+        if self.extend_reparse {
+            extend_entries.push(entry(
+                u64::try_from(R_REPARSE).unwrap(),
+                Some(&file_name(11, "$Reparse", 3, 0, dir_attrs | 0x6)),
+                None,
+            ));
+        }
+        if self.journal.is_some() {
+            extend_entries.push(entry(
+                u64::try_from(R_USN).unwrap(),
+                Some(&file_name(11, "$UsnJrnl", 3, 0, 0x6)),
+                None,
+            ));
+        }
+        extend_entries.push(entry(0, None, None));
         records[11] = Some(record(
             11,
             3,
@@ -324,6 +352,61 @@ impl Fixture {
                         2,
                     ),
                 ],
+            ));
+        }
+        if let Some((max, delta)) = self.journal {
+            let clusters = (delta / 1024).max(1);
+            let mut m = Vec::new();
+            m.extend_from_slice(&max.to_le_bytes());
+            m.extend_from_slice(&delta.to_le_bytes());
+            m.extend_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+            m.extend_from_slice(&0u64.to_le_bytes());
+            let mut h = run_header(clusters, 0);
+            h.flags = 0x8000;
+            records[R_USN] = Some(record(
+                26,
+                1,
+                0,
+                &[
+                    std_info(0x6),
+                    resident(0x80, "$Max", &m, 2),
+                    nonresident(0x80, "$J", h, &mapping_pairs(&[(clusters, Some(J_AT))]), 3),
+                ],
+            ));
+            for c in 0..usize::try_from(clusters).unwrap() {
+                let bit = usize::try_from(J_AT).unwrap() + c;
+                img[36 * CLUSTER + bit / 8] |= 1 << (bit % 8);
+            }
+        }
+        if let Some(flags) = self.quota {
+            let mut d = vec![0u8; 0x30];
+            d[0..4].copy_from_slice(&2u32.to_le_bytes());
+            d[4..8].copy_from_slice(&flags.to_le_bytes());
+            let mut e = vec![0u8; 0x48];
+            e[0..2].copy_from_slice(&0x14u16.to_le_bytes());
+            e[2..4].copy_from_slice(&0x30u16.to_le_bytes());
+            e[8..10].copy_from_slice(&0x48u16.to_le_bytes());
+            e[10..12].copy_from_slice(&4u16.to_le_bytes());
+            e[16..20].copy_from_slice(&1u32.to_le_bytes());
+            e[20..68].copy_from_slice(&d);
+            let mut end = vec![0u8; 16];
+            end[8..10].copy_from_slice(&16u16.to_le_bytes());
+            end[12..14].copy_from_slice(&2u16.to_le_bytes());
+            let body = [e, end].concat();
+            let mut root = vec![0u8; 0x20];
+            root[4..8].copy_from_slice(&0x10u32.to_le_bytes());
+            root[8..12].copy_from_slice(&4096u32.to_le_bytes());
+            root[12] = 1;
+            root[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
+            let total = u32::try_from(0x10 + body.len()).unwrap();
+            root[0x14..0x18].copy_from_slice(&total.to_le_bytes());
+            root[0x18..0x1C].copy_from_slice(&total.to_le_bytes());
+            root.extend_from_slice(&body);
+            records[R_QUOTA] = Some(record(
+                27,
+                1,
+                0,
+                &[std_info(0x6), resident(0x90, "$Q", &root, 2)],
             ));
         }
         if let Some(tag) = self.hiberfil {

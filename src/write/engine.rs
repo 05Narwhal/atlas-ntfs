@@ -90,6 +90,10 @@ pub(crate) struct DirIndex {
     /// The index `$BITMAP` as it was on disk (the union with the new one is
     /// written before the blocks, design §4.3).
     pub old_bitmap: Vec<u8>,
+    /// The index's attribute name (`$I30` for folders, `$Q` for quotas).
+    pub name: String,
+    /// Bytes per index block.
+    pub block: u64,
 }
 
 /// What one transaction has staged.
@@ -103,6 +107,8 @@ pub(crate) struct Txn {
     pub free_runs: Vec<Run>,
     /// Records to free once the metadata is on disk.
     pub free_records: Vec<u64>,
+    /// Journal events of this transaction (design §6.7).
+    pub usn: Vec<super::usn::Event>,
 }
 
 /// The write state of a volume.
@@ -135,6 +141,14 @@ pub(crate) struct Vol {
     pub txn: Txn,
     /// `$MFT` grew in the last commit: the reader is mounted again.
     pub mft_grew: bool,
+    /// The record of `$UsnJrnl` when the volume has an active journal.
+    pub usn: Option<u64>,
+    /// The record of `$Quota` when quota tracking is on.
+    pub quota: Option<u64>,
+    /// The out-of-date flag is not yet set on disk.
+    pub quota_pending: bool,
+    /// The running transaction sets it.
+    pub quota_staged: bool,
 }
 
 fn runs_of(body: &RawBody) -> Option<(Vec<Run>, u64)> {
@@ -222,6 +236,10 @@ impl Vol {
             touched: false,
             txn: Txn::default(),
             mft_grew: false,
+            usn: None,
+            quota: None,
+            quota_pending: false,
+            quota_staged: false,
         })
     }
 
@@ -394,6 +412,10 @@ impl Vol {
         let mut guard = reader.write().unwrap_or_else(PoisonError::into_inner);
         match self.commit() {
             Ok(()) => {
+                if self.quota_staged {
+                    self.quota_pending = false;
+                    self.quota_staged = false;
+                }
                 self.refresh(&mut guard)?;
                 Ok(value)
             }
@@ -412,12 +434,15 @@ impl Vol {
         // Rolling back bits this transaction set cannot fail.
         let _ = self.clusters.rollback(mc);
         let _ = self.records.rollback(mr);
+        self.quota_staged = false;
         self.txn = Txn::default();
     }
 
     /// Builds every step from the loaded files and indexes (memory only).
     fn prepare(&mut self) -> Result<()> {
+        self.stage_quota()?;
         self.finish_indexes()?;
+        self.stage_usn()?;
         self.place_files()
     }
 
@@ -519,6 +544,7 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Resul
     }
     let mut vol = Vol::open(target, &reader, opts)?;
     vol.dos_names = super::dos::volume_makes_dos_names(&reader)?;
+    vol.probe_extend(&reader)?;
     Ok(NtfsWrite {
         vol: Mutex::new(vol),
         reader: RwLock::new(reader),

@@ -22,6 +22,7 @@ use super::mft::append_runs;
 use super::names::{self, NameValue};
 use super::record::{self, Attr, NonRes, Placement, Rec, Value, file_ref};
 use super::stream::{self, RunsStore, refuse};
+use super::usn::{self, Event, reason};
 use crate::attr;
 use crate::le::other;
 use crate::record::{IN_USE, IS_DIR, REF_MASK};
@@ -167,7 +168,7 @@ fn clusters_of(runs: &[Run]) -> u64 {
 
 /// All extents of the attribute `ty`/`name` joined: the runs from VCN 0 and
 /// the first extent's sizes.
-fn merged(rec: &Rec, ty: u32, name: &[u16]) -> Option<NonRes> {
+pub(crate) fn merged(rec: &Rec, ty: u32, name: &[u16]) -> Option<NonRes> {
     let mut ex: Vec<&NonRes> = rec
         .attrs
         .iter()
@@ -185,7 +186,7 @@ fn merged(rec: &Rec, ty: u32, name: &[u16]) -> Option<NonRes> {
 }
 
 /// Replaces every extent of `ty`/`name` by this one.
-fn set_attr(rec: &mut Rec, ty: u32, name: &str, flags: u16, value: Value) -> Result<()> {
+pub(crate) fn set_attr(rec: &mut Rec, ty: u32, name: &str, flags: u16, value: Value) -> Result<()> {
     let units: Vec<u16> = name.encode_utf16().collect();
     rec.attrs.retain(|a| !(a.ty == ty && a.name == units));
     rec.add(Attr {
@@ -256,6 +257,15 @@ fn security_id(rec: &Rec) -> Option<u32> {
     match rec.find(attr::STANDARD_INFORMATION, &[]).map(|a| &a.value) {
         Some(Value::Resident { data, .. }) if data.len() >= 0x38 => le32(data, 0x34),
         _ => None,
+    }
+}
+
+/// The size of the unnamed data of `rec`.
+fn data_len(rec: &Rec) -> u64 {
+    match rec.find(attr::DATA, &[]).map(|a| &a.value) {
+        Some(Value::Resident { data, .. }) => data.len() as u64,
+        Some(Value::NonResident(n)) => n.real,
+        None => 0,
     }
 }
 
@@ -383,7 +393,7 @@ impl Vol {
         Ok(self.rs.saturating_sub(used).saturating_sub(0x20) & !7)
     }
 
-    fn index_source(&self) -> Arc<dyn BlockSource> {
+    pub(crate) fn index_source(&self) -> Arc<dyn BlockSource> {
         self.target.clone()
     }
 
@@ -409,6 +419,8 @@ impl Vol {
                     adds: false,
                     removes: false,
                     old_bitmap,
+                    name: "$I30".to_string(),
+                    block: u64::from(self.geo.index_block_size),
                 },
             );
         }
@@ -621,6 +633,21 @@ impl Vol {
             rec.add(a)?;
         }
         self.insert_names(parent, file_ref(n, seq), &values, name)?;
+        if self.usn.is_some() {
+            let attrs = usn::win32_attrs(si_attrs, is_dir);
+            let mk = |bit| Event {
+                n,
+                file_ref: file_ref(n, seq),
+                parent: pref,
+                attrs,
+                name: long.clone(),
+                bit,
+            };
+            self.usn_note(mk(reason::FILE_CREATE));
+            if real > 0 {
+                self.usn_note(mk(reason::DATA_EXTEND));
+            }
+        }
         let now_mod = now;
         {
             let p = self.file(parent)?;
@@ -755,6 +782,14 @@ impl Vol {
         if rec.flags & IS_DIR != 0 && !self.dir(n)?.w.entries(1)?.is_empty() {
             return Err(Error::NotEmpty);
         }
+        self.usn_note(Event {
+            n,
+            file_ref: file_ref(n, rec.seq),
+            parent: main.parent,
+            attrs: usn::win32_attrs(si_attributes(&rec).unwrap_or(0), rec.flags & IS_DIR != 0),
+            name: main.name.clone(),
+            bit: reason::FILE_DELETE,
+        });
         let values: Vec<NameValue> = names.into_iter().map(|(_, v)| v).collect();
         self.remove_entries(parent, &values)?;
         let now = self.now();
@@ -804,6 +839,25 @@ impl Vol {
                     .ok_or_else(|| other(STRUCTURE, Location::Object(at), "folder has no name"))?;
                 at = up_ref;
             }
+        }
+        if self.usn.is_some() {
+            let attrs = usn::win32_attrs(si_attributes(&rec).unwrap_or(0), rec.flags & IS_DIR != 0);
+            self.usn_note(Event {
+                n,
+                file_ref: file_ref(n, rec.seq),
+                parent: old.parent,
+                attrs,
+                name: old.name.clone(),
+                bit: reason::RENAME_OLD_NAME,
+            });
+            self.usn_note(Event {
+                n,
+                file_ref: file_ref(n, rec.seq),
+                parent: pref,
+                attrs,
+                name: long.clone(),
+                bit: reason::RENAME_NEW_NAME,
+            });
         }
         let old_values: Vec<NameValue> = names.into_iter().map(|(_, v)| v).collect();
         let same = old_parent == new_parent;
@@ -860,6 +914,21 @@ impl Vol {
         let compress = si_attributes(&rec).is_some_and(|a| a & COMPRESSED != 0);
         let now = self.now();
         let modified = ticks_of(times.modified).unwrap_or(now);
+        let old_len = data_len(&rec);
+        if old_len > 0 {
+            self.usn_note_file(n, reason::DATA_TRUNCATION)?;
+        }
+        if len > 0 {
+            let bit = if old_len > 0 {
+                reason::DATA_OVERWRITE
+            } else {
+                reason::DATA_EXTEND
+            };
+            self.usn_note_file(n, bit)?;
+            if old_len > 0 && len > old_len {
+                self.usn_note_file(n, reason::DATA_EXTEND)?;
+            }
+        }
         self.rewrite(n, data, len, Some(modified), progress, compress)
     }
 
@@ -1032,6 +1101,10 @@ impl Vol {
             }
             touch_with(&mut l.rec, now, None);
         }
+        self.usn_note_file(n, reason::BASIC_INFO_CHANGE)?;
+        if toggles {
+            self.usn_note_file(n, reason::COMPRESSION_CHANGE)?;
+        }
         let has_clusters = rec.attrs.iter().any(|a| {
             a.ty == attr::DATA && a.name.is_empty() && matches!(a.value, Value::NonResident(_))
         });
@@ -1058,12 +1131,14 @@ impl Vol {
     /// its blocks and bitmap (design §5.4).
     pub(crate) fn finish_indexes(&mut self) -> Result<()> {
         let dirs: Vec<u64> = self.txn.dirs.keys().copied().collect();
-        let (cs, bs) = (self.cs, u64::from(self.geo.index_block_size));
-        let i30: Vec<u16> = "$I30".encode_utf16().collect();
+        let cs = self.cs;
         for n in dirs {
             let Some(mut d) = self.txn.dirs.remove(&n) else {
                 continue;
             };
+            let bs = d.block;
+            let iname = d.name.clone();
+            let i30: Vec<u16> = iname.encode_utf16().collect();
             if !d.adds && !d.removes {
                 continue;
             }
@@ -1088,7 +1163,7 @@ impl Vol {
                 set_attr(
                     rec,
                     attr::INDEX_ROOT,
-                    "$I30",
+                    &iname,
                     flags,
                     Value::Resident {
                         data: root,
@@ -1114,7 +1189,7 @@ impl Vol {
                 set_attr(
                     rec,
                     attr::INDEX_ALLOCATION,
-                    "$I30",
+                    &iname,
                     flags,
                     Value::NonResident(NonRes::new(
                         attr_runs,
@@ -1130,7 +1205,7 @@ impl Vol {
                 if existing.is_none()
                     && bm.len() <= self.opts.resident_bitmap_max.unwrap_or(RESIDENT_BITMAP)
                 {
-                    set_resident(rec, attr::BITMAP, "$I30", bm)?;
+                    set_resident(rec, attr::BITMAP, &iname, bm)?;
                 } else {
                     let mut bruns = existing.map(|m| m.runs).unwrap_or_default();
                     let have = clusters_of(&bruns);
@@ -1143,7 +1218,7 @@ impl Vol {
                     set_attr(
                         rec,
                         attr::BITMAP,
-                        "$I30",
+                        &iname,
                         0,
                         Value::NonResident(NonRes::new(
                             bruns.clone(),
@@ -1312,8 +1387,20 @@ pub(crate) fn open_index(
     sizes: (u64, usize, u64),
     up: Arc<Upcase>,
 ) -> Result<(IndexWriter<RunsStore>, Vec<u8>)> {
+    open_named_index(rec, n, source, sizes, up, "$I30")
+}
+
+/// As [`open_index`] for the index `name` of the record (`$Q` of `$Quota`).
+pub(crate) fn open_named_index(
+    rec: &Rec,
+    n: u64,
+    source: Arc<dyn BlockSource>,
+    sizes: (u64, usize, u64),
+    up: Arc<Upcase>,
+    name: &str,
+) -> Result<(IndexWriter<RunsStore>, Vec<u8>)> {
     let (cs, rs, block) = sizes;
-    let i30: Vec<u16> = "$I30".encode_utf16().collect();
+    let i30: Vec<u16> = name.encode_utf16().collect();
     let root = match rec.find(attr::INDEX_ROOT, &i30).map(|a| &a.value) {
         Some(Value::Resident { data, .. }) => data.clone(),
         _ => {

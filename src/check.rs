@@ -407,6 +407,19 @@ fn check_inner(
     if let Err(e) = crate::write::volume::backup_boot_sector_matches(&fs, under_bitlocker) {
         r.add(Kind::Corrupt, format!("the backup boot sector: {e}"));
     }
+    for f in files.values() {
+        if f.rec
+            .find(
+                crate::attr::DATA,
+                &"$Max".encode_utf16().collect::<Vec<_>>(),
+            )
+            .is_some()
+        {
+            for p in crate::write::usn::check_journal(&f.rec, &*source, cs) {
+                r.add(Kind::Corrupt, p);
+            }
+        }
+    }
     if let Ok(state) = fs.volume_state()
         && state.flags & 1 != 0
     {

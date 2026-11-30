@@ -272,15 +272,27 @@ pub(crate) fn crash_cuts_with(
     setup: impl Fn(&NtfsWrite),
     op: impl Fn(&NtfsWrite) -> bool,
 ) {
+    crash_cuts_on(
+        Fixture {
+            nonres_mft_bitmap: true,
+            ..Fixture::default()
+        },
+        options,
+        setup,
+        op,
+    );
+}
+
+/// As [`crash_cuts_with`] on the volume `fixture` builds.
+pub(crate) fn crash_cuts_on(
+    fixture: Fixture,
+    options: WriteOptions,
+    setup: impl Fn(&NtfsWrite),
+    op: impl Fn(&NtfsWrite) -> bool,
+) {
     let base = baseline();
     let fresh = |left: i64| {
-        let mem = Arc::new(MemTarget::new(
-            Fixture {
-                nonres_mft_bitmap: true,
-                ..Fixture::default()
-            }
-            .build(),
-        ));
+        let mem = Arc::new(MemTarget::new(fixture.build()));
         let cut = Arc::new(Cut {
             inner: mem.clone(),
             left: AtomicI64::new(i64::MAX / 2),
