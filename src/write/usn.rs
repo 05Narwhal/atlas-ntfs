@@ -50,7 +50,6 @@ const SPARSE: u16 = 0x8000;
 
 /// `USN_REASON_*` (Microsoft's documented values).
 pub(crate) mod reason {
-    pub const DATA_OVERWRITE: u32 = 0x1;
     pub const DATA_EXTEND: u32 = 0x2;
     pub const DATA_TRUNCATION: u32 = 0x4;
     pub const FILE_CREATE: u32 = 0x100;
@@ -302,8 +301,18 @@ impl Vol {
             let mut usn = 0;
             let mut last: Option<&Event> = None;
             for (i, e) in list.iter().enumerate() {
-                mask |= e.bit;
+                // The old name of a rename is a record of its own: the mask the
+                // new name and the close carry does not include it (measured).
+                let own = e.bit == reason::RENAME_OLD_NAME;
+                if !own {
+                    mask |= e.bit;
+                }
                 last = Some(*e);
+                if own {
+                    usn = emit(e, e.bit, now, &mut out, &mut pos);
+                    last = None;
+                    continue;
+                }
                 // Windows logs a delete as the close record alone (measured).
                 if e.bit == reason::FILE_DELETE && i.saturating_add(1) == list.len() {
                     continue;

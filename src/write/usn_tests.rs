@@ -202,12 +202,12 @@ fn remove_rename_overwrite_and_attributes_log_their_reasons() {
         [
             // Rename: old name, new name, close with the new one.
             (0x1000, "a"),
-            (0x3000, "b"),
-            (0x8000_3000, "b"),
-            // Overwrite 5 bytes with 2: truncation, then overwrite.
+            (0x2000, "b"),
+            (0x8000_2000, "b"),
+            // Overwrite 5 bytes with 2: truncation, then extend (Windows' words).
             (0x4, "b"),
-            (0x5, "b"),
-            (0x8000_0005, "b"),
+            (0x6, "b"),
+            (0x8000_0006, "b"),
             // Attributes.
             (0x8000, "b"),
             (0x8000_8000, "b"),

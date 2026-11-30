@@ -492,7 +492,7 @@ fn write_the_n6_images_into_copies_of_windows_bases() {
   \"files\": [
     {{ \"path\": \"q2.txt\", \"size\": 5, \"sha256\": \"{}\", \"attributes\": [] }}
   ],
-  \"usn\": [ \"Data overwrite\", \"Close\" ]
+  \"usn\": [ \"Rename: new name\", \"Data truncation\", \"Data extend\", \"Close\" ]
 }}
 ",
                 sha(b"quota")

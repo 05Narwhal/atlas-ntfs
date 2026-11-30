@@ -918,16 +918,9 @@ impl Vol {
         if old_len > 0 {
             self.usn_note_file(n, reason::DATA_TRUNCATION)?;
         }
+        // Windows logs truncating writes as truncation and extend only (measured).
         if len > 0 {
-            let bit = if old_len > 0 {
-                reason::DATA_OVERWRITE
-            } else {
-                reason::DATA_EXTEND
-            };
-            self.usn_note_file(n, bit)?;
-            if old_len > 0 && len > old_len {
-                self.usn_note_file(n, reason::DATA_EXTEND)?;
-            }
+            self.usn_note_file(n, reason::DATA_EXTEND)?;
         }
         self.rewrite(n, data, len, Some(modified), progress, compress)
     }
@@ -1101,9 +1094,12 @@ impl Vol {
             }
             touch_with(&mut l.rec, now, None);
         }
-        self.usn_note_file(n, reason::BASIC_INFO_CHANGE)?;
+        // Windows logs a compression change alone (measured).
         if toggles {
             self.usn_note_file(n, reason::COMPRESSION_CHANGE)?;
+        }
+        if (old_si ^ new_si) & !COMPRESSED != 0 {
+            self.usn_note_file(n, reason::BASIC_INFO_CHANGE)?;
         }
         let has_clusters = rec.attrs.iter().any(|a| {
             a.ty == attr::DATA && a.name.is_empty() && matches!(a.value, Value::NonResident(_))
