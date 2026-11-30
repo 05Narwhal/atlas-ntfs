@@ -61,6 +61,7 @@ const MIRROR: &str = "The MFT and its mirror disagree: run chkdsk on Windows";
 const BOOT_BACKUP: &str = "The boot sector and its backup disagree: run chkdsk on Windows";
 const UPCASE: &str = "This volume's case table is damaged";
 const FREE_MAP: &str = "The free-space map is damaged: run chkdsk";
+const RESERVED: &str = "BitLocker's own space is not marked used: the volume stays read-only";
 const SHORT: &str = "The image is shorter than the volume";
 const LAYOUT: &str = "Unusual volume layout: read-only";
 const MISSING: &str = "This volume is missing system files: run chkdsk";
@@ -296,12 +297,51 @@ fn mirror_matches(fs: &Ntfs) -> Result<()> {
     Ok(())
 }
 
+/// What BitLocker leaves in the last sector of a volume it encrypts, where
+/// the backup boot sector was: every byte `0x57` (`W`). Measured on volumes
+/// Windows encrypted (all four methods); chkdsk accepts them, so the writer
+/// does too. A volume that is not under BitLocker never has it.
+const BITLOCKER_BACKUP_FILL: u8 = 0x57;
+
 fn backup_boot_sector_matches(fs: &Ntfs) -> Result<()> {
     let mut sector = [0u8; boot::BOOT_LEN];
     fs.source.read_at(fs.geo.volume_bytes, &mut sector)?;
+    if sector.iter().all(|&b| b == BITLOCKER_BACKUP_FILL) {
+        return Ok(());
+    }
     match boot::parse(&sector) {
         Ok(backup) if backup == fs.geo => Ok(()),
         _ => Err(refuse(BOOT_BACKUP)),
+    }
+}
+
+impl Ntfs {
+    /// Checks that every cluster that touches one of `ranges` (byte ranges of
+    /// this volume) is marked used in `$Bitmap`. A volume under BitLocker
+    /// has space the encryption owns (the three FVE metadata blocks and the
+    /// stored copy of the first sectors): Windows accounts for it as files in
+    /// `System Volume Information`, measured on volumes it made. Writing
+    /// through BitLocker is only safe when this holds, because the writer
+    /// would otherwise hand that space to a new file.
+    pub fn check_reserved_in_use(&self, ranges: &[std::ops::Range<u64>]) -> Result<()> {
+        let cluster = u64::from(self.geo.cluster_size).max(1);
+        let bitmap = damaged(self.bitmap(), FREE_MAP)?;
+        let mut piece = Vec::new();
+        for r in ranges {
+            if r.end <= r.start {
+                continue;
+            }
+            let lcn = r.start.checked_div(cluster).unwrap_or(0);
+            let end = r.end.div_ceil(cluster);
+            if end > self.geo.volume_bytes.div_ceil(cluster) {
+                return Err(refuse(RESERVED));
+            }
+            let used = damaged(count_set(&*bitmap, lcn, end, &mut piece), FREE_MAP)?;
+            if used != end.saturating_sub(lcn) {
+                return Err(refuse(RESERVED));
+            }
+        }
+        Ok(())
     }
 }
 

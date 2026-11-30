@@ -166,6 +166,64 @@ fn a_missing_or_different_backup_boot_sector_is_refused() {
 }
 
 #[test]
+fn the_backup_sector_bitlocker_leaves_passes_and_other_fills_do_not() {
+    // Measured on Windows-encrypted volumes: the last sector is all 0x57.
+    assert_eq!(
+        verdict(&Fixture {
+            backup_fill: Some(0x57),
+            ..Fixture::default()
+        }),
+        None
+    );
+    for fill in [0x00u8, 0x56, 0x58, 0xFF] {
+        refused(
+            &Fixture {
+                backup_fill: Some(fill),
+                ..Fixture::default()
+            },
+            "boot sector and its backup",
+        );
+    }
+    // One byte off the fill is a damaged backup, not BitLocker's.
+    let mut img = Fixture {
+        backup_fill: Some(0x57),
+        ..Fixture::default()
+    }
+    .build();
+    let last = img.len() - 1;
+    img[last] = 0;
+    let fs = crate::mount(Arc::new(MemSource::new(img))).expect("mounts");
+    assert!(matches!(fs.check_writable(), Err(Error::ReadOnly { .. })));
+}
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)]
+fn bitlockers_reserved_space_must_be_marked_used() {
+    let f = Fixture::default();
+    let fs = f.mount();
+    let c = CLUSTER as u64;
+    // The system files of the fixture sit in the first clusters.
+    fs.check_reserved_in_use(&[0..c]).unwrap();
+    fs.check_reserved_in_use(&[]).unwrap();
+    fs.check_reserved_in_use(&[5..5]).unwrap();
+    // Past the volume, and a range that includes a free cluster.
+    let size = super::fixture::CLUSTERS as u64 * c;
+    assert!(fs.check_reserved_in_use(&[size - c..size + 1]).is_err());
+    assert!(fs.check_reserved_in_use(&[size..size + 10]).is_err());
+    assert!(fs.check_reserved_in_use(&[0..size]).is_err());
+    // A used cluster whose bit is cleared fails, and the neighbours pass.
+    let g = Fixture {
+        clear_clusters: vec![2],
+        ..Fixture::default()
+    }
+    .mount();
+    g.check_reserved_in_use(&[0..2 * c]).unwrap();
+    assert!(g.check_reserved_in_use(&[2 * c..3 * c]).is_err());
+    assert!(g.check_reserved_in_use(&[2 * c + 7..2 * c + 8]).is_err());
+    assert!(g.check_reserved_in_use(&[c..3 * c]).is_err());
+}
+
+#[test]
 fn a_damaged_case_table_is_refused() {
     refused(
         &Fixture {
@@ -355,6 +413,40 @@ fn mkntfs_images_pass_the_preflight() {
         assert_eq!((state.major, state.minor, state.flags), (3, 1, 0), "{path}");
         fs.check_writable()
             .unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}
+
+/// Windows-encrypted volumes, decrypted to files (`Y3_F4_IMAGES`, a list
+/// separated by `;`; made by atlas-bitlocker's `real_header_fields_and_decrypted_dump`):
+/// the preflight accepts their backup boot sector (all `0x57`) and `$Bitmap`
+/// marks BitLocker's reserved space (measured: three 64 KiB metadata blocks
+/// and the 8 KiB header copy) as used.
+#[test]
+#[ignore = "needs decrypted Windows BitLocker volumes: set Y3_F4_IMAGES"]
+#[allow(clippy::single_range_in_vec_init)]
+fn windows_bitlocker_volumes_pass_the_preflight_and_account_for_their_space() {
+    use atlas_fs_core::io::file::FileSource;
+    let Ok(list) = std::env::var("Y3_F4_IMAGES") else {
+        return;
+    };
+    for path in list.split(';').filter(|p| !p.is_empty()) {
+        let fs = crate::mount(Arc::new(
+            FileSource::open(std::path::Path::new(path)).unwrap(),
+        ))
+        .unwrap();
+        fs.check_writable()
+            .unwrap_or_else(|e| panic!("{path}: preflight: {e}"));
+        let reserved = [
+            35_586_048..35_651_584,
+            50_966_528..51_032_064,
+            66_347_008..66_412_544,
+            35_651_584..35_659_776,
+        ];
+        fs.check_reserved_in_use(&reserved)
+            .unwrap_or_else(|e| panic!("{path}: reserved: {e}"));
+        // And a range of free space (the end of the volume) is refused.
+        let end = fs.geo.volume_bytes;
+        assert!(fs.check_reserved_in_use(&[end - 65_536..end]).is_err());
     }
 }
 

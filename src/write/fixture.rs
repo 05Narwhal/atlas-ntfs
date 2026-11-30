@@ -67,6 +67,9 @@ pub(crate) struct Fixture {
     pub backup_blank: bool,
     /// Leave the backup boot sector out of the image.
     pub no_backup: bool,
+    /// Fill the backup boot sector with this byte (BitLocker fills it with
+    /// `0x57`).
+    pub backup_fill: Option<u8>,
 }
 
 pub(crate) fn clean_log() -> Vec<u8> {
@@ -94,6 +97,7 @@ impl Default for Fixture {
             mirror_usn_differs: false,
             backup_blank: false,
             no_backup: false,
+            backup_fill: None,
         }
     }
 }
@@ -156,6 +160,9 @@ impl Fixture {
         }
         if self.no_backup {
             img.truncate(CLUSTERS * CLUSTER);
+        }
+        if let Some(fill) = self.backup_fill {
+            img[CLUSTERS * CLUSTER..].fill(fill);
         }
 
         put(&mut img, LOG_AT, &self.log);
