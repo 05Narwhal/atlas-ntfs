@@ -103,7 +103,7 @@ fn dump_records() {
         let fs = crate::mount(Arc::new(MemSource::new(file[at..].to_vec()))).expect("mounts");
         println!("=== {path}");
         let mut records = std::collections::BTreeSet::new();
-        for dir in [5u64, 40, 48, 49] {
+        for dir in [5u64, 39, 40, 41, 48, 49] {
             let Ok(tree) = fs.tree_of(NodeId(dir)) else {
                 continue;
             };
@@ -349,4 +349,27 @@ fn links_match_windows_bytes() {
     o.insert(links::object_id_entry(id, oid_file_ref)).unwrap();
     let mine = o.finish().unwrap().root.expect("a root");
     assert_eq!(mine, root_of(25), "$O root");
+}
+
+/// Prints record `Y3_N5_RECORD` of the first VHD in `Y3_N4_VHDS`, hex, from its first attribute.
+#[test]
+#[ignore = "needs a Windows-made VHD: set Y3_N4_VHDS and Y3_N5_RECORD"]
+#[allow(clippy::print_stdout)]
+fn dump_raw_record() {
+    let (Ok(list), Ok(n)) = (std::env::var("Y3_N4_VHDS"), std::env::var("Y3_N5_RECORD")) else {
+        return;
+    };
+    let path = list.split(';').next().unwrap();
+    let file = std::fs::read(path).expect("the VHD reads");
+    let at = (0..file.len().min(16 << 20) / 512)
+        .map(|i| i * 512)
+        .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))
+        .expect("an NTFS boot sector");
+    let fs = crate::mount(Arc::new(MemSource::new(file[at..].to_vec()))).expect("mounts");
+    let (buf, h) = fs.ctx().record(n.parse().unwrap()).unwrap();
+    let first = usize::from(u16::from_le_bytes([buf[0x14], buf[0x15]]));
+    println!("used {} first {first}", h.used);
+    for (i, c) in buf[first..h.used].chunks(16).enumerate() {
+        println!("{:04x}: {:02x?}", first + i * 16, c);
+    }
 }

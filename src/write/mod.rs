@@ -18,6 +18,7 @@ mod grow;
 pub mod index;
 pub mod links;
 pub mod logfile;
+pub mod lznt1;
 pub mod mft;
 pub mod names;
 pub mod ops;
