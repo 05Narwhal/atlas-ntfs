@@ -52,6 +52,11 @@ pub struct WriteOptions {
     /// Largest index `$BITMAP` kept in the record (`None`: 128 bytes); tests
     /// set 0 to exercise the non-resident form.
     pub resident_bitmap_max: Option<usize>,
+    /// The byte ranges BitLocker owns when the target is the decrypted view
+    /// of a BitLocker volume (`BitLocker::reserved_ranges`): the all-`0x57`
+    /// backup boot sector is accepted and the ranges must be in use in
+    /// `$Bitmap` (design §9). `None` for a plain volume.
+    pub under_bitlocker: Option<Vec<std::ops::Range<u64>>>,
 }
 
 /// One write that belongs to the commit.
@@ -508,7 +513,10 @@ const _: () = {
 pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<NtfsWrite> {
     let source: Arc<dyn BlockSource> = target.clone();
     let reader = mount(source)?;
-    reader.check_writable()?;
+    match &opts.under_bitlocker {
+        Some(reserved) => reader.check_writable_under_bitlocker(reserved)?,
+        None => reader.check_writable()?,
+    }
     let mut vol = Vol::open(target, &reader, opts)?;
     vol.dos_names = super::dos::volume_makes_dos_names(&reader)?;
     Ok(NtfsWrite {

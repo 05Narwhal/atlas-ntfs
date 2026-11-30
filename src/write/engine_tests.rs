@@ -605,3 +605,122 @@ fn write_a_fragmented_file_with_an_attribute_list() {
     fs.close().unwrap();
     std::fs::write(format!("{path}.manifest"), manifest).unwrap();
 }
+
+/// Copies Windows-made base VHDs into the chkdsk queue and writes into the
+/// copies with the engine: a multi-level folder, a drained folder, deletes,
+/// an overwrite and a move, 8.3 pairs where the base makes them. Each image
+/// gets an `<name>.expect.json` for `check-ntfs.ps1`.
+/// `Y3_N3_QUEUE=<queue dir> Y3_N3_BASES=<bases dir>`.
+#[test]
+#[ignore = "needs the Windows-made bases: set Y3_N3_BASES and Y3_N3_QUEUE"]
+fn write_into_copies_of_windows_bases() {
+    use atlas_fs_core::io::block::WritableSlice;
+    use sha2::{Digest, Sha256};
+    let (Ok(bases), Ok(queue)) = (std::env::var("Y3_N3_BASES"), std::env::var("Y3_N3_QUEUE"))
+    else {
+        return;
+    };
+    let hex = |b: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(b);
+        h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+    };
+    for base in ["base-4k", "base-64k", "8dot3-off"] {
+        let src = std::path::Path::new(&bases).join(format!("{base}.vhd"));
+        let dst = std::path::Path::new(&queue).join(format!("n3-{base}.vhd"));
+        std::fs::copy(&src, &dst).expect("copies the base");
+        let file = std::fs::read(&dst).expect("reads");
+        let at = (0..file.len().min(16 << 20) / 512)
+            .map(|i| i * 512)
+            .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))
+            .expect("an NTFS boot sector");
+        let sectors = u64::from_le_bytes(file[at + 0x28..at + 0x30].try_into().unwrap());
+        let bps = u64::from(u16::from_le_bytes(
+            file[at + 0x0B..at + 0x0D].try_into().unwrap(),
+        ));
+        let len = (sectors + 1) * bps;
+        drop(file);
+        let whole = Arc::new(atlas_fs_core::io::file::FileTarget::open(&dst).expect("opens"));
+        let part = Arc::new(WritableSlice::new(whole, at as u64, len).expect("slice"));
+        let fs = mount_writable(part, WriteOptions::default())
+            .expect("a Windows volume mounts for writing");
+        let root = fs.root();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let docs = fs
+            .create_dir(root, "Documents and Reports", &NewTimes::default())
+            .unwrap();
+        for (name, len, seed) in [
+            ("Read Me.txt", 40, 1u8),
+            ("Quarterly Report 2026.bin", 6000, 2),
+            ("big.bin", 2_500_000, 3),
+        ] {
+            let b = pattern(len, seed);
+            put(&fs, docs, name, &b);
+            files.push((format!("Documents and Reports/{name}"), b));
+        }
+        let many = fs.create_dir(root, "many", &NewTimes::default()).unwrap();
+        for i in 0..900 {
+            let name = format!("a-fairly-long-file-name-number-{i:05}.txt");
+            let b = pattern(i % 900, i as u8);
+            put(&fs, many, &name, &b);
+            if i % 3 == 0 {
+                fs.remove(fs.lookup(many, &name).unwrap().unwrap()).unwrap();
+            } else {
+                files.push((format!("many/{name}"), b));
+            }
+        }
+        let drain = fs
+            .create_dir(root, "drained", &NewTimes::default())
+            .unwrap();
+        for i in 0..300 {
+            put(
+                &fs,
+                drain,
+                &format!("temporary-file-with-a-long-name-{i:04}.tmp"),
+                b"t",
+            );
+        }
+        for i in 0..300 {
+            let n = fs
+                .lookup(
+                    drain,
+                    &format!("temporary-file-with-a-long-name-{i:04}.tmp"),
+                )
+                .unwrap()
+                .unwrap();
+            fs.remove(n).unwrap();
+        }
+        let f = fs
+            .lookup(docs, "Quarterly Report 2026.bin")
+            .unwrap()
+            .unwrap();
+        let nb = pattern(70_000, 9);
+        fs.overwrite(
+            f,
+            &mut &nb[..],
+            nb.len() as u64,
+            &NewTimes::default(),
+            &mut go,
+        )
+        .unwrap();
+        fs.rename(f, root, "Moved Quarterly Report.bin").unwrap();
+        files.retain(|(p, _)| p != "Documents and Reports/Quarterly Report 2026.bin");
+        files.push(("Moved Quarterly Report.bin".into(), nb));
+        fs.close().unwrap();
+        let entries: Vec<String> = files
+            .iter()
+            .map(|(p, b)| {
+                format!(
+                    "{{ \"path\": \"{p}\", \"size\": {}, \"sha256\": \"{}\" }}",
+                    b.len(),
+                    hex(b)
+                )
+            })
+            .collect();
+        let json = format!(
+            "{{\n  \"name\": \"n3-{base}\",\n  \"unit\": \"N3\",\n  \"note\": \"written by atlas-ntfs write::engine into a copy of {base}: multi-level folder, a drained folder, deletes, an overwrite and a move (pairs of 8.3 names where the base makes them)\",\n  \"files\": [\n    {}\n  ]\n}}\n",
+            entries.join(",\n    ")
+        );
+        std::fs::write(dst.with_extension("expect.json"), json).unwrap();
+    }
+}

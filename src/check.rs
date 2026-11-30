@@ -90,8 +90,18 @@ struct File {
 
 /// Checks the NTFS volume in `source`.
 pub fn check(source: Arc<dyn BlockSource>) -> CheckReport {
+    check_with(source, false)
+}
+
+/// [`check`] for the decrypted view of a BitLocker volume: its all-`0x57`
+/// backup boot sector is not a problem.
+pub fn check_under_bitlocker(source: Arc<dyn BlockSource>) -> CheckReport {
+    check_with(source, true)
+}
+
+fn check_with(source: Arc<dyn BlockSource>, under_bitlocker: bool) -> CheckReport {
     let mut r = CheckReport::default();
-    if let Err(e) = check_inner(source, &mut r) {
+    if let Err(e) = check_inner(source, under_bitlocker, &mut r) {
         r.add(Kind::Corrupt, format!("the check could not go on: {e}"));
     }
     r
@@ -135,7 +145,11 @@ fn load(
     record::flatten(base, exts)
 }
 
-fn check_inner(source: Arc<dyn BlockSource>, r: &mut CheckReport) -> Result<()> {
+fn check_inner(
+    source: Arc<dyn BlockSource>,
+    under_bitlocker: bool,
+    r: &mut CheckReport,
+) -> Result<()> {
     let fs = mount(source.clone())?;
     let (rs, cs) = (fs.geo.record_size as usize, u64::from(fs.geo.cluster_size));
     let mft: Arc<dyn BlockSource> = fs.mft.clone();
@@ -371,7 +385,7 @@ fn check_inner(source: Arc<dyn BlockSource>, r: &mut CheckReport) -> Result<()> 
     if let Err(e) = crate::write::volume::mirror_matches(&fs) {
         r.add(Kind::Leak, format!("$MFTMirr is out of step: {e}"));
     }
-    if let Err(e) = crate::write::volume::backup_boot_sector_matches(&fs, false) {
+    if let Err(e) = crate::write::volume::backup_boot_sector_matches(&fs, under_bitlocker) {
         r.add(Kind::Corrupt, format!("the backup boot sector: {e}"));
     }
     if let Ok(state) = fs.volume_state()
