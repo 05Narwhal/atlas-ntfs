@@ -724,3 +724,54 @@ fn write_into_copies_of_windows_bases() {
         std::fs::write(dst.with_extension("expect.json"), json).unwrap();
     }
 }
+
+/// Prints record 0 of the NTFS volume in a VHD (`Y3_N3_VHD`), to look at
+/// what `$MFT` growth left.
+#[test]
+#[ignore = "needs a VHD: set Y3_N3_VHD"]
+#[allow(clippy::print_stdout)]
+fn dump_mft_record() {
+    use crate::write::record::{Rec, Value};
+    let Ok(path) = std::env::var("Y3_N3_VHD") else {
+        return;
+    };
+    let file = std::fs::read(path).expect("reads");
+    let at = 65536;
+    let fs = crate::mount(Arc::new(atlas_fs_core::io::block::MemSource::new(
+        file[at..].to_vec(),
+    )))
+    .expect("mounts");
+    let rs = fs.geo.record_size as usize;
+    let mut raw = vec![0u8; rs];
+    fs.mft.read_at(0, &mut raw).expect("record 0");
+    let rec = Rec::parse(&mut raw, 0).expect("parses");
+    println!(
+        "record size {rs}, cluster {}, links {}",
+        fs.geo.cluster_size, rec.links
+    );
+    println!("raw header {:02x?}", &raw[..0x30]);
+    for a in &rec.attrs {
+        println!("encoded {:#x}: {:02x?}", a.ty, a.encode().unwrap());
+    }
+    for a in &rec.attrs {
+        match &a.value {
+            Value::Resident { data, .. } => {
+                println!("{:#x} resident {} bytes id {}", a.ty, data.len(), a.id)
+            }
+            Value::NonResident(n) => println!(
+                "{:#x} nonres id {} start_vcn {} alloc {} real {} runs {}: {:?}",
+                a.ty,
+                a.id,
+                n.start_vcn,
+                n.allocated,
+                n.real,
+                n.runs.len(),
+                n.runs
+                    .iter()
+                    .take(12)
+                    .map(|r| (r.vcn, r.len, r.lcn))
+                    .collect::<Vec<_>>()
+            ),
+        }
+    }
+}

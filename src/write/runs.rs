@@ -26,6 +26,16 @@ fn unsigned_len(v: u64) -> usize {
     usize::try_from(bits.div_ceil(8)).unwrap_or(8).max(1)
 }
 
+/// Bytes of a run length: the fewest that hold it, and one more when the top
+/// bit of the last would be set: ntfs-3g and Windows read the length as a
+/// signed number, so 240 is `F0 00`, not `F0` (found by `ntfsfix` on a grown
+/// `$MFT` whose `$DATA` was 240 clusters).
+fn length_len(v: u64) -> usize {
+    let n = unsigned_len(v);
+    let top_set = n < 8 && v >> n.saturating_mul(8).saturating_sub(1) & 1 == 1;
+    if top_set { n.saturating_add(1) } else { n }
+}
+
 /// Fewest bytes (1 to 8) that hold `v` as a two's complement integer.
 fn signed_len(v: i64) -> usize {
     // Bits needed: the magnitude's bits plus a sign bit.
@@ -42,7 +52,7 @@ fn signed_len(v: i64) -> usize {
 /// Bytes of one encoded run given the running cluster `prev`; also returns
 /// the new running cluster.
 fn run_len(run: &Run, prev: u64) -> Result<(usize, u64)> {
-    let len_bytes = unsigned_len(run.len);
+    let len_bytes = length_len(run.len);
     match run.lcn {
         None => Ok((1usize.saturating_add(len_bytes), prev)),
         Some(lcn) => {
@@ -119,7 +129,7 @@ pub fn encode(runs: &[Run]) -> Result<Vec<u8>> {
                 run.vcn,
             )
         })?;
-        let len_bytes = unsigned_len(run.len);
+        let len_bytes = length_len(run.len);
         let off_bytes = match run.lcn {
             None => 0,
             Some(lcn) => signed_len(delta(lcn, prev)?),
@@ -331,5 +341,36 @@ mod tests {
                 assert_eq!(list.runs(), &runs);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::*;
+
+    #[test]
+    fn a_length_with_its_top_bit_set_gets_a_padding_byte() {
+        for (len, bytes) in [
+            (127u64, 1usize),
+            (128, 2),
+            (240, 2),
+            (255, 2),
+            (256, 2),
+            (32768, 3),
+            (65535, 3),
+            (0x7FFF, 2),
+        ] {
+            assert_eq!(length_len(len), bytes, "{len}");
+        }
+        let runs = [Run {
+            vcn: 0,
+            len: 240,
+            lcn: Some(10912),
+        }];
+        let enc = encode(&runs).unwrap();
+        assert_eq!(&enc[..4], &[0x22, 0xF0, 0x00, 0xA0], "{enc:02x?}");
+        let mut list = RunList::new();
+        list.extend(0, &enc, 1 << 20, 4096, 0).unwrap();
+        assert_eq!(list.runs().first().map(|r| r.len), Some(240));
     }
 }
