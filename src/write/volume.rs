@@ -300,7 +300,8 @@ fn mirror_matches(fs: &Ntfs) -> Result<()> {
 /// What BitLocker leaves in the last sector of a volume it encrypts, where
 /// the backup boot sector was: every byte `0x57` (`W`). Measured on volumes
 /// Windows encrypted (all four methods); chkdsk accepts them, so the writer
-/// does too. A volume that is not under BitLocker never has it.
+/// does too. Only BitLocker volumes were measured; no other volume was seen
+/// with it.
 const BITLOCKER_BACKUP_FILL: u8 = 0x57;
 
 fn backup_boot_sector_matches(fs: &Ntfs) -> Result<()> {
