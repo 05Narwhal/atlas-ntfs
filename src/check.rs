@@ -175,17 +175,6 @@ fn check_inner(source: Arc<dyn BlockSource>, r: &mut CheckReport) -> Result<()> 
                         ));
                     }
                 }
-                let mut ids = BTreeSet::new();
-                for a in &rec.attrs {
-                    if !ids.insert((
-                        a.id,
-                        matches!(&a.value, Value::NonResident(nr) if nr.start_vcn > 0),
-                    )) {
-                        // The same id twice in the merged record can be two
-                        // records' ids: only a real clash within one record
-                        // matters, which `Rec::parse` already rejects.
-                    }
-                }
                 files.insert(n, File { rec, runs });
             }
             Err(e) => r.add(Kind::Corrupt, format!("record {n} does not parse: {e}")),
@@ -378,7 +367,13 @@ fn check_inner(source: Arc<dyn BlockSource>, r: &mut CheckReport) -> Result<()> 
         }
         let _ = dos::DOS;
     }
-    // The volume: flags, log, mirror.
+    // The volume: flags, log, mirror, backup boot sector.
+    if let Err(e) = crate::write::volume::mirror_matches(&fs) {
+        r.add(Kind::Leak, format!("$MFTMirr is out of step: {e}"));
+    }
+    if let Err(e) = crate::write::volume::backup_boot_sector_matches(&fs, false) {
+        r.add(Kind::Corrupt, format!("the backup boot sector: {e}"));
+    }
     if let Ok(state) = fs.volume_state()
         && state.flags & 1 != 0
     {

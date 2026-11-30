@@ -264,7 +264,10 @@ impl Fixture {
             5,
             3,
             0,
-            &[std_info(0x6), resident(0x90, "$I30", &root_value(&root), 3)],
+            &[
+                root_std_info(),
+                resident(0x90, "$I30", &root_value(&root), 3),
+            ],
         ));
         records[6] = plain(6, &[std_info(0x6), data(1, 36, 64, 2)]);
         records[7] = plain(7, &[std_info(0x6), data(1, 0, 1024, 2)]);
@@ -352,4 +355,13 @@ impl Fixture {
     pub(crate) fn mount(&self) -> Ntfs {
         mount(Arc::new(MemSource::new(self.build()))).expect("the fixture mounts")
     }
+}
+
+/// The root's `$STANDARD_INFORMATION` in the 72-byte form with a security id
+/// (every folder of a real volume has one).
+fn root_std_info() -> Vec<u8> {
+    let mut v = vec![0u8; 0x48];
+    put(&mut v, 0x20, &6u32.to_le_bytes());
+    put(&mut v, 0x34, &0x101u32.to_le_bytes());
+    resident(0x10, "", &v, 0)
 }

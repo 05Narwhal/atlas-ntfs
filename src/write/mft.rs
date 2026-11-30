@@ -84,14 +84,29 @@ impl RecordMap {
 
     /// True when at least `k` records from 24 up are free.
     pub fn has_free_n(&mut self, k: u64) -> Result<bool> {
-        let mut at = FIRST_FILE;
-        for _ in 0..k {
+        let from = self.hint.clamp(FIRST_FILE, self.records.max(FIRST_FILE));
+        let mut at = from;
+        let mut found = 0u64;
+        while found < k {
             match self.bits.find(at, self.records, false)? {
-                Some(i) => at = i.saturating_add(1),
-                None => return Ok(false),
+                Some(i) => {
+                    found = found.saturating_add(1);
+                    at = i.saturating_add(1);
+                }
+                None => break,
             }
         }
-        Ok(true)
+        let mut at = FIRST_FILE;
+        while found < k && at < from {
+            match self.bits.find(at, from, false)? {
+                Some(i) => {
+                    found = found.saturating_add(1);
+                    at = i.saturating_add(1);
+                }
+                None => break,
+            }
+        }
+        Ok(found >= k)
     }
 
     fn take(&mut self, n: u64, seq_of: &mut dyn FnMut(u64) -> Result<u16>) -> Result<(u64, u16)> {

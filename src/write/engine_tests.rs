@@ -44,6 +44,7 @@ pub(crate) fn baseline() -> Vec<String> {
 pub(crate) fn opts() -> WriteOptions {
     WriteOptions {
         fixed_now: Some(133_000_000_000_000_000),
+        ..WriteOptions::default()
     }
 }
 
@@ -263,6 +264,14 @@ impl BlockTarget for Cut {
 /// the number the whole operation makes; after each cut the bytes must be
 /// crash-safe and mount.
 pub(crate) fn crash_cuts(setup: impl Fn(&NtfsWrite), op: impl Fn(&NtfsWrite) -> bool) {
+    crash_cuts_with(opts(), setup, op);
+}
+
+pub(crate) fn crash_cuts_with(
+    options: WriteOptions,
+    setup: impl Fn(&NtfsWrite),
+    op: impl Fn(&NtfsWrite) -> bool,
+) {
     let base = baseline();
     let fresh = |left: i64| {
         let mem = Arc::new(MemTarget::new(
@@ -277,7 +286,7 @@ pub(crate) fn crash_cuts(setup: impl Fn(&NtfsWrite), op: impl Fn(&NtfsWrite) -> 
             left: AtomicI64::new(i64::MAX / 2),
             writes: AtomicI64::new(0),
         });
-        let fs = mount_writable(cut.clone(), opts()).expect("mounts");
+        let fs = mount_writable(cut.clone(), options.clone()).expect("mounts");
         setup(&fs);
         cut.writes.store(0, Ordering::SeqCst);
         cut.left.store(left, Ordering::SeqCst);
@@ -466,4 +475,133 @@ fn check_the_written_image() {
         r.problems,
         r.truncated
     );
+}
+
+#[test]
+fn a_non_resident_folder_bitmap_survives_every_cut() {
+    // The bitmap of a folder index moves out of the record at once.
+    let o = WriteOptions {
+        resident_bitmap_max: Some(0),
+        ..opts()
+    };
+    crash_cuts_with(
+        o,
+        |fs| {
+            let d = fs.create_dir(fs.root(), "d", &NewTimes::default()).unwrap();
+            for i in 0..4 {
+                put(fs, d, &format!("seed-file-with-a-long-name-{i}"), b"x");
+            }
+        },
+        |fs| {
+            let d = fs.lookup(fs.root(), "d").unwrap().unwrap();
+            for i in 0..14 {
+                let name = format!("added-file-with-a-long-name-{i:02}");
+                if fs
+                    .create_file(d, &name, &mut &b"y"[..], 1, &NewTimes::default(), &mut go)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            true
+        },
+    );
+}
+
+#[test]
+fn dos_names_come_as_pairs_and_combined_names() {
+    let (fs, t) = writable();
+    fs.lock().dos_names = true;
+    let root = fs.root();
+    let d = fs
+        .create_dir(root, "A Folder With A Long Name", &NewTimes::default())
+        .unwrap();
+    let f = put(&fs, d, "A long file name.txt", b"data");
+    let short = put(&fs, d, "SHORT.TXT", b"x");
+    let lower = put(&fs, d, "lower.txt", b"y");
+    // Listed once each, found by every name.
+    assert_eq!(fs.lookup(d, "a long file name.txt").unwrap(), Some(f));
+    assert_eq!(fs.lookup(d, "ALONGF~1.TXT").unwrap(), Some(f));
+    assert_eq!(fs.lookup(d, "short.txt").unwrap(), Some(short));
+    assert_eq!(fs.lookup(d, "LOWER.TXT").unwrap(), Some(lower));
+    // Case-only rename, a move, and a remove that takes both entries.
+    fs.rename(f, d, "A LONG FILE NAME.txt").unwrap();
+    assert_eq!(fs.lookup(d, "alongf~1.txt").unwrap(), Some(f));
+    fs.rename(f, root, "Moved Long Name.txt").unwrap();
+    assert_eq!(fs.lookup(d, "ALONGF~1.TXT").unwrap(), None);
+    assert!(fs.lookup(root, "MOVEDL~1.TXT").unwrap().is_some());
+    fs.remove(f).unwrap();
+    assert_eq!(fs.lookup(root, "MOVEDL~1.TXT").unwrap(), None);
+    // A second long name that shortens the same way gets the next number.
+    let a = put(&fs, d, "Same Prefix One.txt", b"1");
+    let b = put(&fs, d, "Same Prefix Two.txt", b"2");
+    assert_eq!(fs.lookup(d, "SAMEPR~1.TXT").unwrap(), Some(a));
+    assert_eq!(fs.lookup(d, "SAMEPR~2.TXT").unwrap(), Some(b));
+    fs.close().unwrap();
+    assert_clean_since(&t, &baseline());
+}
+
+/// A file in a badly fragmented volume: its runs need an attribute list and
+/// extension records. Image from `mkntfs` (about 8 MiB, 4 KiB clusters) named
+/// by `Y3_N3_IMAGE2`; the manifest goes next to it as in the test above.
+#[test]
+#[ignore = "needs a small image made by mkntfs: set Y3_N3_IMAGE2"]
+fn write_a_fragmented_file_with_an_attribute_list() {
+    use sha2::{Digest, Sha256};
+    let Ok(path) = std::env::var("Y3_N3_IMAGE2") else {
+        return;
+    };
+    let target = Arc::new(
+        atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).expect("opens"),
+    );
+    let fs = mount_writable(target, WriteOptions::default()).expect("mounts writable");
+    let root = fs.root();
+    let hex = |b: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(b);
+        h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+    };
+    let mut manifest = String::new();
+    let d = fs.create_dir(root, "frag", &NewTimes::default()).unwrap();
+    let mut files = Vec::new();
+    for i in 0..400 {
+        let name = format!("f{i:04}");
+        let b = pattern(8192, i as u8);
+        files.push((name.clone(), put(&fs, d, &name, &b), b));
+    }
+    // Take the rest of the free space, then free every other file: the only
+    // free clusters are 320 holes of two clusters.
+    let free = fs.info().free_bytes.expect("free space");
+    let filler_len = usize::try_from(free).unwrap() - 8 * 4096;
+    let filler = pattern(filler_len, 5);
+    put(&fs, root, "filler", &filler);
+    manifest.push_str(&format!("filler\t{}\t{}\n", filler.len(), hex(&filler)));
+    for (i, (name, n, b)) in files.iter().enumerate() {
+        if i % 2 == 1 {
+            fs.remove(*n).unwrap();
+        } else {
+            manifest.push_str(&format!("frag/{name}\t{}\t{}\n", b.len(), hex(b)));
+        }
+    }
+    let big = pattern(1_400_000, 1);
+    let n = put(&fs, d, "big", &big);
+    assert_eq!(read(&fs, n), big);
+    fs.remove(n).unwrap();
+    assert_eq!(fs.lookup(d, "big").unwrap(), None);
+    let big2 = pattern(1_400_000, 2);
+    let n = put(&fs, d, "big", &big2);
+    assert_eq!(read(&fs, n), big2);
+    let small = pattern(100_000, 3);
+    fs.overwrite(
+        n,
+        &mut &small[..],
+        small.len() as u64,
+        &NewTimes::default(),
+        &mut go,
+    )
+    .unwrap();
+    assert_eq!(read(&fs, n), small);
+    manifest.push_str(&format!("frag/big\t{}\t{}\n", small.len(), hex(&small)));
+    fs.close().unwrap();
+    std::fs::write(format!("{path}.manifest"), manifest).unwrap();
 }

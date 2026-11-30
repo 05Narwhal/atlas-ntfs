@@ -349,6 +349,8 @@ pub struct ClusterMap {
     taken: Vec<(u64, u64)>,
     /// Ranges freed by this operation, withheld until `commit_frees`.
     withheld: Vec<(u64, u64)>,
+    /// Free clusters, counted once from the bitmap and kept up to date.
+    free: Option<u64>,
 }
 
 impl ClusterMap {
@@ -361,6 +363,7 @@ impl ClusterMap {
             hint: 0,
             taken: Vec::new(),
             withheld: Vec::new(),
+            free: None,
         }
     }
 
@@ -405,6 +408,7 @@ impl ClusterMap {
         while self.taken.len() > mark.taken {
             if let Some((s, e)) = self.taken.pop() {
                 self.bits.set_range(s, e, false)?;
+                self.free = self.free.map(|f| f.saturating_add(e.saturating_sub(s)));
             }
         }
         self.withheld.truncate(mark.withheld);
@@ -418,8 +422,13 @@ impl ClusterMap {
 
     /// Free clusters, counted from the bitmap (a full scan).
     pub fn free_clusters(&mut self) -> Result<u64> {
+        if let Some(f) = self.free {
+            return Ok(f);
+        }
         let total = self.total;
-        self.bits.count_clear(0, total)
+        let f = self.bits.count_clear(0, total)?;
+        self.free = Some(f);
+        Ok(f)
     }
 
     /// The pieces to write after the allocations (design §4.3 step 2).
@@ -498,6 +507,7 @@ impl ClusterMap {
             let e = s.saturating_add(l);
             self.bits.set_range(s, e, true)?;
             self.taken.push((s, e));
+            self.free = self.free.map(|f| f.saturating_sub(l));
             out.push(Run {
                 vcn,
                 len: l,
@@ -626,6 +636,7 @@ impl ClusterMap {
             self.bits.set_range(s, e, false)?;
             n = n.saturating_add(e.saturating_sub(s));
         }
+        self.free = self.free.map(|f| f.saturating_add(n));
         Ok(n)
     }
 

@@ -278,7 +278,7 @@ pub(super) fn raw_mft_record(fs: &Ntfs, n: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn mirror_matches(fs: &Ntfs) -> Result<()> {
+pub(crate) fn mirror_matches(fs: &Ntfs) -> Result<()> {
     let node = damaged(fs.ctx().load(MIRROR_RECORD), MIRROR)?;
     let Some(mirror) = node.data else {
         return Err(refuse(MIRROR));
@@ -323,7 +323,7 @@ fn mirror_matches(fs: &Ntfs) -> Result<()> {
 /// volume with that last sector stays read-only.
 const BITLOCKER_BACKUP_FILL: u8 = 0x57;
 
-fn backup_boot_sector_matches(fs: &Ntfs, under_bitlocker: bool) -> Result<()> {
+pub(crate) fn backup_boot_sector_matches(fs: &Ntfs, under_bitlocker: bool) -> Result<()> {
     let mut sector = [0u8; boot::BOOT_LEN];
     fs.source.read_at(fs.geo.volume_bytes, &mut sector)?;
     if under_bitlocker && sector.iter().all(|&b| b == BITLOCKER_BACKUP_FILL) {

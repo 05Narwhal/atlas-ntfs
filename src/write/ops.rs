@@ -117,16 +117,20 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
     if dir && matches!(what, What::Overwrite) {
         return Some("Folders have no data to overwrite");
     }
-    // The root's special folders.
+    // The root's special folders. Items go into `$RECYCLE.BIN` through the
+    // bin path, so only renaming and removing it is refused.
+    let guarded: &[&str] = if what == What::Create {
+        &["System Volume Information"]
+    } else {
+        &["System Volume Information", "$RECYCLE.BIN"]
+    };
     if let Ok(names) = links::names_of(rec) {
         for (_, n) in &names {
             if n.parent & REF_MASK == ROOT
-                && ["System Volume Information", "$RECYCLE.BIN"]
-                    .iter()
-                    .any(|s| {
-                        up.compare(n.name.iter().copied(), s.encode_utf16())
-                            == std::cmp::Ordering::Equal
-                    })
+                && guarded.iter().any(|s| {
+                    up.compare(n.name.iter().copied(), s.encode_utf16())
+                        == std::cmp::Ordering::Equal
+                })
             {
                 return Some("This is a system folder of the volume");
             }
@@ -198,13 +202,17 @@ fn set_resident(rec: &mut Rec, ty: u32, name: &str, data: Vec<u8>) -> Result<()>
 }
 
 /// The `$STANDARD_INFORMATION` value of a new item (the 72-byte form).
-fn std_info_value(times: [u64; 4], attrs: u32, security_id: u32) -> Vec<u8> {
-    let mut v = vec![0u8; 0x48];
+fn std_info_value(times: [u64; 4], attrs: u32, security_id: Option<u32>) -> Vec<u8> {
+    // The 72-byte form carries a security id; a volume whose folders are
+    // still in the 48-byte form keeps it for what is made in them.
+    let mut v = vec![0u8; if security_id.is_some() { 0x48 } else { 0x30 }];
     for (i, t) in times.iter().enumerate() {
         put(&mut v, i.saturating_mul(8), &t.to_le_bytes());
     }
     put(&mut v, 0x20, &attrs.to_le_bytes());
-    put(&mut v, 0x34, &security_id.to_le_bytes());
+    if let Some(id) = security_id {
+        put(&mut v, 0x34, &id.to_le_bytes());
+    }
     v
 }
 
@@ -224,10 +232,10 @@ fn touch(rec: &mut Rec, now: u64, modified: Option<u64>) {
 }
 
 /// The security id the record's `$STANDARD_INFORMATION` has (0 for none).
-fn security_id(rec: &Rec) -> u32 {
+fn security_id(rec: &Rec) -> Option<u32> {
     match rec.find(attr::STANDARD_INFORMATION, &[]).map(|a| &a.value) {
-        Some(Value::Resident { data, .. }) => le32(data, 0x34).unwrap_or(0),
-        _ => 0,
+        Some(Value::Resident { data, .. }) if data.len() >= 0x38 => le32(data, 0x34),
+        _ => None,
     }
 }
 
@@ -547,7 +555,7 @@ impl Vol {
     ) -> Result<u64> {
         let long = names::validate(name)?;
         let pref = self.parent_ref(parent)?;
-        let sec = security_id(&self.file(parent)?.rec);
+        let sec = self.security_for(parent)?;
         let plan = self.plan_names(parent, &long)?;
         let (n, seq) = self.alloc_record()?;
         let now = self.now();
@@ -738,7 +746,7 @@ impl Vol {
                 if at == ROOT {
                     break;
                 }
-                let l = self.file(at)?;
+                let l = self.load_file(at)?;
                 let up_ref = links::names_of(&l.rec)?
                     .into_iter()
                     .find(|(_, v)| v.namespace != dos::DOS)
@@ -878,6 +886,11 @@ impl Vol {
             if !d.adds && !d.removes {
                 continue;
             }
+            let limit = {
+                let l = self.txn.files.get(&n).ok_or_else(|| not_found(n))?;
+                root_limit_of(&l.rec, self.rs)?
+            };
+            d.w.fit_root(limit)?;
             let ch = d.w.finish()?;
             let prio = if d.adds { P_MODIFIED } else { P_REMOVES };
             let block_prio = if d.adds { 10 } else { P_REMOVES };
@@ -891,9 +904,9 @@ impl Vol {
             }
             // `$INDEX_ALLOCATION`: grown to cover every block.
             let need_bytes = ch.blocks_total.saturating_mul(bs);
-            let mut runs = merged(rec, attr::INDEX_ALLOCATION, &i30)
-                .map(|m| m.runs)
-                .unwrap_or_default();
+            let cur = merged(rec, attr::INDEX_ALLOCATION, &i30);
+            let cur_real = cur.as_ref().map_or(0, |m| m.real);
+            let mut runs = cur.map(|m| m.runs).unwrap_or_default();
             let have = clusters_of(&runs);
             let need = need_bytes.div_ceil(cs);
             let had_attr = rec.find(attr::INDEX_ALLOCATION, &i30).is_some();
@@ -901,7 +914,7 @@ impl Vol {
                 let new = self.clusters.alloc(need.saturating_sub(have))?;
                 append_runs(&mut runs, have, &new);
             }
-            if need > have || (ch.blocks_total > 0 && !had_attr) {
+            if need > have || need_bytes > cur_real || (ch.blocks_total > 0 && !had_attr) {
                 let attr_runs = runs.clone();
                 set_attr(
                     rec,
@@ -919,7 +932,9 @@ impl Vol {
             let runs = Arc::new(runs);
             if let Some(bm) = ch.bitmap {
                 let existing = merged(rec, attr::BITMAP, &i30);
-                if existing.is_none() && bm.len() <= RESIDENT_BITMAP {
+                if existing.is_none()
+                    && bm.len() <= self.opts.resident_bitmap_max.unwrap_or(RESIDENT_BITMAP)
+                {
                     set_resident(rec, attr::BITMAP, "$I30", bm)?;
                 } else {
                     let mut bruns = existing.map(|m| m.runs).unwrap_or_default();
@@ -1060,12 +1075,9 @@ impl Vol {
             }
         }
         self.txn.free_runs.extend(l.list_runs.iter().cloned());
-        let mut rec = l.rec;
-        rec.flags &= !IN_USE;
-        rec.links = 0;
-        let bytes = rec.encode(self.rs)?;
-        self.txn.steps.push((P_FREED, Step::Record(n, bytes)));
-        self.txn.free_records.push(n);
+        // The base record as it is on disk, not the merged one (which may not
+        // fit a record).
+        self.stage_free_record(n)?;
         for (m, _) in l.exts {
             self.stage_free_record(m)?;
         }
@@ -1154,4 +1166,19 @@ pub(crate) fn open_index(
         n,
     )?;
     Ok((w, old_bitmap))
+}
+
+impl Vol {
+    /// The security id a new child of `parent` gets (the hook lane S2 replaces
+    /// with real inheritance, design §7.3): the parent's own id. A parent in the
+    /// 48-byte form has none, and its children are made in that form too; id
+    /// 0 in the 72-byte form cannot be copied, and writing `$Secure` is S2's.
+    pub(crate) fn security_for(&mut self, parent: u64) -> Result<Option<u32>> {
+        match security_id(&self.file(parent)?.rec) {
+            Some(0) => Err(Error::unsupported(
+                "this folder has no security descriptor to inherit",
+            )),
+            other => Ok(other),
+        }
+    }
 }

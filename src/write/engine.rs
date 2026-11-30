@@ -41,8 +41,6 @@ const FAILED: &str =
     "a write to this volume failed; Windows will check it the next time it is connected";
 /// `$Volume`'s dirty flag.
 pub const VOLUME_DIRTY: u16 = 0x0001;
-/// Records whose change is also written to `$MFTMirr`.
-const MIRRORED: u64 = 4;
 /// Ticks between 1601-01-01 and 1970-01-01.
 const EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 
@@ -51,6 +49,9 @@ const EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 pub struct WriteOptions {
     /// A fixed "now" (FILETIME) for tests; `None` reads the clock.
     pub fixed_now: Option<u64>,
+    /// Largest index `$BITMAP` kept in the record (`None`: 128 bytes); tests
+    /// set 0 to exercise the non-resident form.
+    pub resident_bitmap_max: Option<usize>,
 }
 
 /// One write that belongs to the commit.
@@ -109,6 +110,7 @@ pub(crate) struct Vol {
     /// `$MFT`'s `$DATA` runs and the `$MFTMirr` runs.
     pub mft_runs: Vec<Run>,
     pub mirror_runs: Vec<Run>,
+    pub mirror_bytes: u64,
     pub log_runs: Vec<Run>,
     pub log_len: u64,
     pub bitmap_runs: Vec<Run>,
@@ -157,7 +159,7 @@ impl Vol {
                 Err(refuse("A system file has an unusual layout: read-only"))
             };
         let (mft_runs, mft_len, _) = stream_of(0, attr::DATA, &[])?;
-        let (mirror_runs, _, _) = stream_of(1, attr::DATA, &[])?;
+        let (mirror_runs, mirror_bytes, _) = stream_of(1, attr::DATA, &[])?;
         let (log_runs, log_len, _) = stream_of(2, attr::DATA, &[])?;
         let (bitmap_runs, _, bitmap_src) = stream_of(6, attr::DATA, &[])?;
         let (mbitmap_runs, _, mbitmap_src) = stream_of(0, attr::BITMAP, &[])
@@ -200,6 +202,7 @@ impl Vol {
             cs,
             mft_runs,
             mirror_runs,
+            mirror_bytes,
             log_runs,
             log_len,
             bitmap_runs,
@@ -257,7 +260,7 @@ impl Vol {
     /// Writes record `n` and, for the first four, its mirror copy.
     pub(crate) fn write_record_mirrored(&self, n: u64, bytes: &[u8]) -> Result<()> {
         self.write_record(n, bytes)?;
-        if n < MIRRORED {
+        if self.mirrored(n) {
             let at = n.saturating_mul(self.rs as u64);
             if at.saturating_add(self.rs as u64) <= self.mirror_len() {
                 stream::write(&*self.target, &self.mirror_runs, self.cs, at, bytes)?;
@@ -266,11 +269,15 @@ impl Vol {
         Ok(())
     }
 
+    /// Bytes of `$MFTMirr`'s data: its real size (4 records on Windows' volumes, a
+    /// whole cluster of records on 64 KiB-cluster volumes made by mkntfs).
     fn mirror_len(&self) -> u64 {
-        self.mirror_runs
-            .iter()
-            .fold(0u64, |a, r| a.saturating_add(r.len))
-            .saturating_mul(self.cs)
+        self.mirror_bytes
+    }
+
+    /// True when record `n` has a copy in `$MFTMirr`.
+    fn mirrored(&self, n: u64) -> bool {
+        n.saturating_add(1).saturating_mul(self.rs as u64) <= self.mirror_len()
     }
 
     /// Writes the dirty pieces of both bitmaps.
@@ -430,7 +437,7 @@ impl Vol {
                 }
                 Step::Record(n, bytes) => {
                     self.write_record(*n, bytes)?;
-                    if *n < MIRRORED {
+                    if self.mirrored(*n) {
                         mirror.insert(*n, bytes.clone());
                     }
                 }
