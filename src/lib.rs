@@ -106,6 +106,7 @@ pub mod le;
 pub mod lznt1;
 pub mod node;
 pub mod record;
+pub mod recycle;
 pub mod reparse;
 pub mod runs;
 pub mod security;
