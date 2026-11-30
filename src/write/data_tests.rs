@@ -687,6 +687,59 @@ fn the_writer_is_the_readers_inverse_on_a_cluster_size_of_4096() {
     assert!(back == data);
 }
 
+#[test]
+fn a_file_that_is_a_terabyte_of_hole_costs_nothing_and_a_huge_plain_one_is_refused() {
+    let (fs, t) = dirty();
+    let len = 1u64 << 40;
+    for (name, compress) in [("sparse", None), ("compressed", Some(true))] {
+        let spec = NewFile {
+            len,
+            holes: vec![0..len],
+            compress,
+            ..NewFile::default()
+        };
+        let started = std::time::Instant::now();
+        let f = fs
+            .create_file_with(fs.root(), name, &mut &b""[..], &spec, &mut go)
+            .unwrap();
+        assert!(started.elapsed().as_secs() < 5, "{name} took too long");
+        assert_eq!(fs.metadata(f).unwrap().size, Some(len));
+        let nr = data_of(&rec_of(&fs, f)).1.unwrap();
+        assert_eq!(nr.compressed, Some(0));
+        assert_eq!(nr.runs.len(), 1, "one run of hole: {:?}", nr.runs);
+        // A read in the middle is zeros.
+        let src = fs.open(f, Stream::Data).unwrap();
+        let mut buf = [1u8; 64];
+        src.read_at(len / 2, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; 64]);
+    }
+    // Without holes the volume says no at once, before reading anything.
+    for compress in [Some(false), Some(true)] {
+        let spec = NewFile {
+            len,
+            compress,
+            ..NewFile::default()
+        };
+        let started = std::time::Instant::now();
+        let e = fs
+            .create_file_with(fs.root(), "huge", &mut std::io::repeat(7), &spec, &mut go)
+            .unwrap_err();
+        assert!(started.elapsed().as_secs() < 20, "{compress:?}");
+        assert!(matches!(e, Error::NoSpace { .. }), "{e:?}");
+    }
+    fs.close().unwrap();
+    assert_clean_since(&t, &baseline());
+}
+
+#[test]
+fn the_sparse_unit_is_sixteen_clusters_up_to_4k_and_one_cluster_above() {
+    use super::data::sparse_unit;
+    assert_eq!(sparse_unit(512), (16, 4));
+    assert_eq!(sparse_unit(4096), (16, 4));
+    assert_eq!(sparse_unit(8192), (1, 0));
+    assert_eq!(sparse_unit(65536), (1, 0));
+}
+
 /// One file of [`n5_tree`]: where, what it holds, and the Windows attribute
 /// names it must show.
 pub(crate) struct Expected {

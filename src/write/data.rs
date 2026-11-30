@@ -175,13 +175,23 @@ impl UnitHoles {
         self.ranges.is_empty()
     }
 
-    /// Like [`Self::covers`], without moving the cursor (a look ahead).
-    fn peek(&self, a: u64, b: u64) -> bool {
+    /// Where the next hole after `a` starts, without moving the cursor.
+    fn next_start(&self, a: u64) -> Option<u64> {
         self.ranges
             .iter()
             .skip(self.next)
-            .find(|r| r.end > a)
-            .is_some_and(|r| r.start <= a && b <= r.end)
+            .find(|r| r.start > a)
+            .map(|r| r.start)
+    }
+
+    /// When the unit that starts at `a` lies in a hole, how many units of
+    /// that hole follow from it (at least one); asked in increasing order.
+    fn hole_units(&mut self, a: u64, ub: u64) -> Option<u64> {
+        while self.ranges.get(self.next).is_some_and(|r| r.end <= a) {
+            self.next = self.next.saturating_add(1);
+        }
+        let r = self.ranges.get(self.next).filter(|r| r.start <= a)?;
+        Some(r.end.saturating_sub(a).div_ceil(ub).max(1))
     }
 
     /// True when `[a, b)` (asked in increasing order) lies in a hole.
@@ -441,24 +451,19 @@ impl Vol {
         let mut u = 0u64;
         while u < units {
             let a = u.saturating_mul(ub);
-            let e = len.min(a.saturating_add(ub));
-            if holes.covers(a, e) {
+            if let Some(k) = holes.hole_units(a, ub) {
+                let e = len.min(a.saturating_add(k.saturating_mul(ub)));
                 src.skip(e.saturating_sub(a));
-                b.hole(unit);
+                b.hole(k.saturating_mul(unit));
                 done = done.saturating_add(e.saturating_sub(a));
-                u = u.saturating_add(1);
+                u = u.saturating_add(k);
                 continue;
             }
-            // The span of units up to the next hole unit.
-            let mut v = u.saturating_add(1);
-            while v < units {
-                let a2 = v.saturating_mul(ub);
-                let e2 = len.min(a2.saturating_add(ub));
-                if holes.peek(a2, e2) {
-                    break;
-                }
-                v = v.saturating_add(1);
-            }
+            // The span of units up to the next hole.
+            let v = holes
+                .next_start(a)
+                .map_or(units, |s| s.checked_div(ub).unwrap_or(units))
+                .min(units);
             let end = len.min(v.saturating_mul(ub));
             let bytes = end.saturating_sub(a);
             let runs = self.clusters.alloc(bytes.div_ceil(cs))?;
@@ -494,6 +499,18 @@ impl Vol {
         let mut u = 0u64;
         while u < units {
             let upto = units.min(u.saturating_add(batch_units));
+            // A hole of many units is one step.
+            if let Some(k) = holes.hole_units(u.saturating_mul(ub), ub) {
+                let a = u.saturating_mul(ub);
+                let e = len.min(a.saturating_add(k.saturating_mul(ub)));
+                src.skip(e.saturating_sub(a));
+                b.hole(k.saturating_mul(UNIT_CLUSTERS));
+                u = u.saturating_add(k);
+                if progress(e).is_break() {
+                    return Err(Error::Cancelled);
+                }
+                continue;
+            }
             let mut batch: Vec<Unit> = Vec::new();
             for k in u..upto {
                 let a = k.saturating_mul(ub);
