@@ -9,12 +9,13 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, TryLockError};
 
 use super::engine::NtfsWrite;
-use super::ops::{FIRST_USER, ROOT, What, restriction};
+use super::ops::{Carry, FIRST_USER, ROOT, What, restriction};
 use super::record::Rec;
 use atlas_fs_core::error::Result;
 use atlas_fs_core::fs::{
-    AllocationMap, Allowed, DirStream, Extent, FileSystem, FileSystemWrite, Metadata, NewTimes,
-    NodeId, ScanEntry, ScanSummary, Stream, VolumeIdentity, VolumeInfo, WriteSupport, XattrInfo,
+    AllocationMap, Allowed, DirStream, Extent, FileAttributes, FileSystem, FileSystemWrite,
+    Metadata, NewFile, NewTimes, NodeId, ScanEntry, ScanSummary, Stream, VolumeIdentity,
+    VolumeInfo, WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::BlockSource;
 
@@ -139,11 +140,50 @@ impl FileSystemWrite for NtfsWrite {
         times: &NewTimes,
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<NodeId> {
+        let carry = Carry {
+            len,
+            times,
+            holes: &[],
+            compress: None,
+            attributes: None,
+        };
         let mut v = self.lock();
         v.transact(&self.reader, |v| {
-            v.do_create_file(parent.0, name, data, len, times, progress)
+            v.do_create_file(parent.0, name, data, progress, &carry)
         })
         .map(NodeId)
+    }
+
+    fn create_file_with(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        spec: &NewFile,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        let carry = Carry {
+            len: spec.len,
+            times: &spec.times,
+            holes: &spec.holes,
+            compress: spec.compress,
+            attributes: spec.attributes.map(|a| a.0),
+        };
+        let mut v = self.lock();
+        v.transact(&self.reader, |v| {
+            v.do_create_file(parent.0, name, data, progress, &carry)
+        })
+        .map(NodeId)
+    }
+
+    fn set_attributes(&self, node: NodeId, attributes: FileAttributes) -> Result<()> {
+        let mut v = self.lock();
+        // The old data, in case compressing or uncompressing rewrites it
+        // (a folder has none).
+        let old = self.read().open(node, Stream::Data).ok();
+        v.transact(&self.reader, |v| {
+            v.do_set_attributes(node.0, attributes.0, old)
+        })
     }
 
     fn overwrite(

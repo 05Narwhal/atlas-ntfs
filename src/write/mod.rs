@@ -11,6 +11,7 @@
 //! is set until `close`.
 
 pub mod alloc;
+pub(crate) mod data;
 pub mod dos;
 pub mod engine;
 mod fs_impl;
@@ -29,6 +30,8 @@ pub mod volume;
 
 pub use engine::{NtfsWrite, WriteOptions, mount_writable};
 
+#[cfg(test)]
+mod data_tests;
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]

@@ -13,6 +13,7 @@ use std::io::Read;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use super::data;
 use super::dos::{self, Plan};
 use super::engine::{DirIndex, Loaded, Step, Vol};
 use super::index::{Collation, Entry, IndexWriter, Insert};
@@ -26,7 +27,7 @@ use crate::le::other;
 use crate::record::{IN_USE, IS_DIR, REF_MASK};
 use crate::runs::Run;
 use crate::upcase::Upcase;
-use atlas_fs_core::error::{Error, IoContext, Location, Result};
+use atlas_fs_core::error::{Error, Location, Result};
 use atlas_fs_core::fs::{NewTimes, Timestamp};
 use atlas_fs_core::io::block::BlockSource;
 
@@ -37,12 +38,17 @@ pub(crate) const ROOT: u64 = 5;
 pub(crate) const FIRST_USER: u64 = 24;
 /// `FILE_ATTRIBUTE_ARCHIVE`.
 const ARCHIVE: u32 = 0x20;
+/// The attribute bits `set_attributes` and a copy may choose: read-only,
+/// hidden, system and archive.
+pub(crate) const SETTABLE: u32 = 0x27;
+/// `FILE_ATTRIBUTE_COMPRESSED`.
+pub(crate) const COMPRESSED: u32 = 0x800;
+/// `FILE_ATTRIBUTE_SPARSE_FILE`.
+const SPARSE_FILE: u32 = 0x200;
 /// Ticks between 1601-01-01 and 1970-01-01.
 const EPOCH_TICKS: i128 = 116_444_736_000_000_000;
 /// The most bytes a resident index `$BITMAP` takes before it moves out.
 const RESIDENT_BITMAP: usize = 128;
-/// Bytes streamed per piece of file data.
-const PIECE: u64 = 1 << 20;
 /// Priorities of the commit's steps (engine.rs).
 const P_NEW: u8 = 5;
 pub(crate) const P_MODIFIED: u8 = 20;
@@ -56,6 +62,7 @@ pub(crate) enum What {
     Rename,
     Remove,
     Overwrite,
+    Attributes,
 }
 
 fn le32(b: &[u8], at: usize) -> Option<u32> {
@@ -74,7 +81,9 @@ fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
 /// and what lane N4 still owns).
 pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static str> {
     let dir = rec.flags & IS_DIR != 0;
-    if rec.number < FIRST_USER && !(rec.number == ROOT && what == What::Create) {
+    if rec.number < FIRST_USER
+        && !(rec.number == ROOT && matches!(what, What::Create | What::Attributes))
+    {
         return Some("This is a system file of the volume");
     }
     let std = rec.find(attr::STANDARD_INFORMATION, &[]);
@@ -102,14 +111,6 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
     }
     if matches!(what, What::Rename | What::Remove) && has(0x40) {
         return Some("This file has an object id: not supported yet");
-    }
-    if matches!(what, What::Overwrite)
-        && rec
-            .attrs
-            .iter()
-            .any(|a| a.ty == attr::DATA && a.flags & (attr::FLAG_COMPRESSED | 0x8000) != 0)
-    {
-        return Some("Compressed and sparse files cannot be overwritten yet");
     }
     if matches!(what, What::Rename | What::Remove) && links::link_count(rec).is_ok_and(|c| c > 1) {
         return Some("This file has several names: not supported yet");
@@ -219,14 +220,33 @@ fn std_info_value(times: [u64; 4], attrs: u32, security_id: Option<u32>) -> Vec<
 /// Sets the modified, MFT-changed and accessed times of the record's
 /// `$STANDARD_INFORMATION`.
 fn touch(rec: &mut Rec, now: u64, modified: Option<u64>) {
+    touch_with(rec, now, Some(modified.unwrap_or(now)));
+}
+
+/// As [`touch`], but `None` leaves the modification time alone.
+fn touch_with(rec: &mut Rec, now: u64, modified: Option<u64>) {
     for a in &mut rec.attrs {
         if a.ty == attr::STANDARD_INFORMATION
             && let Value::Resident { data, .. } = &mut a.value
             && data.len() >= 0x20
         {
-            put(data, 0x08, &modified.unwrap_or(now).to_le_bytes());
+            if let Some(m) = modified {
+                put(data, 0x08, &m.to_le_bytes());
+            }
             put(data, 0x10, &now.to_le_bytes());
             put(data, 0x18, &now.to_le_bytes());
+        }
+    }
+}
+
+/// Changes the attribute bits of the record's `$STANDARD_INFORMATION`.
+pub(crate) fn set_si_attributes(rec: &mut Rec, f: impl Fn(u32) -> u32) {
+    for a in &mut rec.attrs {
+        if a.ty == attr::STANDARD_INFORMATION
+            && let Value::Resident { data, .. } = &mut a.value
+            && let Some(old) = le32(data, 0x20)
+        {
+            put(data, 0x20, &f(old).to_le_bytes());
         }
     }
 }
@@ -243,6 +263,28 @@ fn not_found(n: u64) -> Error {
     Error::NotFound { node: n }
 }
 
+/// What a new file carries besides its name (`NewFile`, design §6.4, §6.5).
+pub(crate) struct Carry<'a> {
+    /// The file's length in bytes.
+    pub len: u64,
+    /// Its dates.
+    pub times: &'a NewTimes,
+    /// Ranges whose bytes the data reader does not yield.
+    pub holes: &'a [std::ops::Range<u64>],
+    /// `None`: as the folder says.
+    pub compress: Option<bool>,
+    /// Windows attribute bits to keep (only [`SETTABLE`] are used).
+    pub attributes: Option<u32>,
+}
+
+/// The attribute bits in the record's `$STANDARD_INFORMATION`.
+pub(crate) fn si_attributes(rec: &Rec) -> Option<u32> {
+    match rec.find(attr::STANDARD_INFORMATION, &[]).map(|a| &a.value) {
+        Some(Value::Resident { data, .. }) => le32(data, 0x20),
+        _ => None,
+    }
+}
+
 /// What the file's data is, once streamed (before the record is built).
 pub(crate) struct Stored {
     /// Clusters of a non-resident `$DATA`; empty for resident data.
@@ -250,6 +292,15 @@ pub(crate) struct Stored {
     /// The bytes of resident data.
     pub resident: Option<Vec<u8>>,
     pub len: u64,
+    /// Bytes the runs cover, holes included (the attribute's allocated size).
+    pub coverage: u64,
+    /// Bytes of clusters that have a location (the compressed size, and the
+    /// allocated size in the `$FILE_NAME`).
+    pub kept: u64,
+    /// The attribute flags: compressed or sparse (0 for plain data).
+    pub flags: u16,
+    /// The compression unit exponent (4 for compressed and sparse).
+    pub unit_shift: u8,
 }
 
 impl Vol {
@@ -481,64 +532,18 @@ impl Vol {
 
     // ---- data ----
 
-    /// Reads `len` bytes from `data`: into the record when they fit
-    /// `resident_room`, else straight into new clusters (design §5.6).
-    pub(crate) fn store_data(
-        &mut self,
-        data: &mut dyn Read,
-        len: u64,
-        resident_room: usize,
-        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
-    ) -> Result<Stored> {
-        let io = |e: std::io::Error, at: u64, n: u64| {
-            Error::io(IoContext::Read { offset: at, len: n }, e)
-        };
-        if len <= resident_room as u64 {
-            let mut buf = vec![0u8; usize::try_from(len).unwrap_or(0)];
-            data.read_exact(&mut buf).map_err(|e| io(e, 0, len))?;
-            if progress(len).is_break() {
-                return Err(Error::Cancelled);
-            }
-            return Ok(Stored {
-                runs: Vec::new(),
-                resident: Some(buf),
-                len,
-            });
-        }
-        let cs = self.cs;
-        let runs = self.clusters.alloc(len.div_ceil(cs))?;
-        let piece = PIECE.checked_div(cs).unwrap_or(1).max(1).saturating_mul(cs);
-        let mut buf = vec![0u8; usize::try_from(piece).map_err(|_| refuse("piece size"))?];
-        let mut done = 0u64;
-        while done < len {
-            let want = piece.min(len.saturating_sub(done));
-            let w = usize::try_from(want).unwrap_or(0);
-            let padded = usize::try_from(want.div_ceil(cs).saturating_mul(cs)).unwrap_or(w);
-            let chunk = buf
-                .get_mut(..padded)
-                .ok_or_else(|| refuse("piece larger than its buffer"))?;
-            let (head, tail) = chunk.split_at_mut(w.min(padded));
-            data.read_exact(head).map_err(|e| io(e, done, want))?;
-            tail.fill(0);
-            stream::write(&*self.target, &runs, cs, done, chunk)?;
-            done = done.saturating_add(want);
-            if progress(done).is_break() {
-                return Err(Error::Cancelled);
-            }
-        }
-        Ok(Stored {
-            runs,
-            resident: None,
-            len,
-        })
-    }
-
     fn data_attr(&self, s: Stored) -> Attr {
         match s.resident {
             Some(bytes) => Attr::resident(attr::DATA, "", bytes),
             None => {
-                let alloc = clusters_of(&s.runs).saturating_mul(self.cs);
-                Attr::non_resident(attr::DATA, "", NonRes::new(s.runs, alloc, s.len, s.len))
+                let mut body = NonRes::new(s.runs, s.coverage, s.len, s.len);
+                if s.flags != 0 {
+                    body.compressed = Some(s.kept);
+                    body.unit_shift = s.unit_shift;
+                }
+                let mut a = Attr::non_resident(attr::DATA, "", body);
+                a.flags = s.flags;
+                a
             }
         }
     }
@@ -552,6 +557,7 @@ impl Vol {
         is_dir: bool,
         times: &NewTimes,
         stored: Option<Stored>,
+        si_attrs: u32,
     ) -> Result<u64> {
         let long = names::validate(name)?;
         let pref = self.parent_ref(parent)?;
@@ -562,9 +568,8 @@ impl Vol {
         let created = ticks_of(times.created).unwrap_or(now);
         let modified = ticks_of(times.modified).unwrap_or(now);
         let t = [created, modified, now, now];
-        let si_attrs = if is_dir { 0 } else { ARCHIVE };
         let (alloc, real) = match &stored {
-            Some(s) => (clusters_of(&s.runs).saturating_mul(self.cs), s.len),
+            Some(s) => (s.kept, s.len),
             None => (0, 0),
         };
         let base = NameValue {
@@ -595,7 +600,22 @@ impl Vol {
         rec.links = 1;
         if is_dir {
             let root = self.empty_root(n, &rec)?;
-            set_resident(&mut rec, attr::INDEX_ROOT, "$I30", root)?;
+            // A folder that is compressed says so on its index too (measured).
+            let flags = if si_attrs & COMPRESSED != 0 {
+                attr::FLAG_COMPRESSED
+            } else {
+                0
+            };
+            set_attr(
+                &mut rec,
+                attr::INDEX_ROOT,
+                "$I30",
+                flags,
+                Value::Resident {
+                    data: root,
+                    indexed: 0,
+                },
+            )?;
         } else if let Some(s) = stored {
             let a = self.data_attr(s);
             rec.add(a)?;
@@ -625,7 +645,22 @@ impl Vol {
         name: &str,
         times: &NewTimes,
     ) -> Result<u64> {
-        self.new_item(parent, name, true, times, None)
+        let compressed = self.parent_compressed(parent)? && self.cs <= data::MAX_COMPRESS_CLUSTER;
+        self.new_item(
+            parent,
+            name,
+            true,
+            times,
+            None,
+            if compressed { COMPRESSED } else { 0 },
+        )
+    }
+
+    /// True when folder `parent` has the compressed attribute (new items in
+    /// it inherit it).
+    fn parent_compressed(&mut self, parent: u64) -> Result<bool> {
+        let rec = &self.file(parent)?.rec;
+        Ok(si_attributes(rec).is_some_and(|a| a & COMPRESSED != 0))
     }
 
     pub(crate) fn do_create_file(
@@ -633,19 +668,34 @@ impl Vol {
         parent: u64,
         name: &str,
         data: &mut dyn Read,
-        len: u64,
-        times: &NewTimes,
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+        carry: &Carry<'_>,
     ) -> Result<u64> {
+        let (len, times) = (carry.len, carry.times);
         // Fail on a bad name or a taken one before any data is read.
         let long = names::validate(name)?;
         self.parent_ref(parent)?;
         self.name_free(parent, &long, name)?;
+        let compress = match carry.compress {
+            Some(c) => c,
+            None => self.parent_compressed(parent)?,
+        } && self.cs <= data::MAX_COMPRESS_CLUSTER;
         // The room a resident value would have in a record with the usual
         // attributes (they are small: the record is rebuilt in `new_item`).
         let room = self.new_file_room(&long);
-        let stored = self.store_data(data, len, room, progress)?;
-        self.new_item(parent, name, false, times, Some(stored))
+        let opts = data::DataOpts {
+            holes: carry.holes,
+            compress,
+        };
+        let stored = self.store_data(data, len, room, progress, &opts)?;
+        let mut bits = carry.attributes.map_or(ARCHIVE, |a| a & SETTABLE);
+        if compress {
+            bits |= COMPRESSED;
+        }
+        if stored.is_sparse() {
+            bits |= SPARSE_FILE;
+        }
+        self.new_item(parent, name, false, times, Some(stored), bits)
     }
 
     fn name_free(&mut self, parent: u64, long: &[u16], shown: &str) -> Result<()> {
@@ -802,10 +852,32 @@ impl Vol {
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<()> {
         let up = self.up.clone();
-        let mut rec = self.file(n)?.rec.clone();
+        let rec = self.file(n)?.rec.clone();
         if let Some(why) = restriction(&rec, What::Overwrite, &up) {
             return Err(refuse(why));
         }
+        // A compressed file stays compressed (design §6.4).
+        let compress = si_attributes(&rec).is_some_and(|a| a & COMPRESSED != 0);
+        let now = self.now();
+        let modified = ticks_of(times.modified).unwrap_or(now);
+        self.rewrite(n, data, len, Some(modified), progress, compress)
+    }
+
+    /// Replaces the data of file `n` (new clusters, then the swap, the old
+    /// ones freed with the commit). `modified` is the new modification time;
+    /// `None` keeps the file's own (a change of attributes rewrites the data
+    /// but is not a modification). `compress` is the flag the data is
+    /// written with.
+    pub(crate) fn rewrite(
+        &mut self,
+        n: u64,
+        data: &mut dyn Read,
+        len: u64,
+        modified: Option<u64>,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+        compress: bool,
+    ) -> Result<()> {
+        let mut rec = self.file(n)?.rec.clone();
         let names = links::names_of(&rec)?;
         let mut old_runs = Vec::new();
         for a in &rec.attrs {
@@ -819,14 +891,16 @@ impl Vol {
         rec.attrs
             .retain(|a| !(a.ty == attr::DATA && a.name.is_empty()));
         let room = rec.resident_room(self.rs, 0)?;
-        let stored = self.store_data(data, len, room, progress)?;
-        let (alloc, real) = (
-            clusters_of(&stored.runs).saturating_mul(self.cs),
-            stored.len,
-        );
+        let opts = data::DataOpts {
+            holes: &[],
+            compress: compress && self.cs <= data::MAX_COMPRESS_CLUSTER,
+        };
+        let stored = self.store_data(data, len, room, progress, &opts)?;
+        let (alloc, real) = (stored.kept, stored.len);
+        // Plain, compressed or resident: never sparse (the new data has no holes).
+        let sparse = if stored.is_sparse() { SPARSE_FILE } else { 0 };
         let a = self.data_attr(stored);
         let now = self.now();
-        let modified = ticks_of(times.modified).unwrap_or(now);
         // The file's own record: new data, the size and times in every name.
         let mut values = Vec::new();
         for a_ in &mut rec.attrs {
@@ -836,7 +910,10 @@ impl Vol {
                 let mut v = NameValue::parse(data)?;
                 v.allocated = alloc;
                 v.real = real;
-                v.times[1] = modified;
+                v.attrs = (v.attrs & !SPARSE_FILE) | sparse;
+                if let Some(m) = modified {
+                    v.times[1] = m;
+                }
                 v.times[2] = now;
                 v.times[3] = now;
                 *data = v.encode();
@@ -844,7 +921,8 @@ impl Vol {
             }
         }
         rec.add(a)?;
-        touch(&mut rec, now, Some(modified));
+        set_si_attributes(&mut rec, |a| (a & !SPARSE_FILE) | sparse);
+        touch_with(&mut rec, now, modified);
         // The entries duplicate the names: change them with the record.
         for (_, old) in &names {
             let parent = old.parent & REF_MASK;
@@ -869,6 +947,109 @@ impl Vol {
         self.txn.free_runs.extend(old_runs);
         self.file(n)?.rec = rec;
         Ok(())
+    }
+
+    // ---- attributes ----
+
+    /// Writes every name of file `n` (its `$FILE_NAME` values) into the
+    /// indexes of the folders that hold them.
+    fn sync_names(&mut self, n: u64) -> Result<()> {
+        let rec = self.file(n)?.rec.clone();
+        for (_, v) in links::names_of(&rec)? {
+            let parent = v.parent & REF_MASK;
+            let d = self.dir(parent)?;
+            if !d
+                .w
+                .replace(Entry::file_name(file_ref(n, rec.seq), v.encode()))?
+            {
+                return Err(other(
+                    STRUCTURE,
+                    Location::Object(n),
+                    "name has no index entry",
+                ));
+            }
+            d.adds = true;
+        }
+        Ok(())
+    }
+
+    /// `set_attributes` (design §6.4): read-only, hidden, system, archive and
+    /// compressed. Everything else the item has is kept. Compressing or
+    /// uncompressing a file rewrites its data from `old` in this transaction;
+    /// a folder only changes the flag that new items inherit.
+    pub(crate) fn do_set_attributes(
+        &mut self,
+        n: u64,
+        attrs: u32,
+        old: Option<Arc<dyn BlockSource>>,
+    ) -> Result<()> {
+        let up = self.up.clone();
+        let rec = self.file(n)?.rec.clone();
+        if let Some(why) = restriction(&rec, What::Attributes, &up) {
+            return Err(refuse(why));
+        }
+        let mask = SETTABLE | COMPRESSED;
+        let old_si = si_attributes(&rec)
+            .ok_or_else(|| other(STRUCTURE, Location::Object(n), "no standard information"))?;
+        let new_si = (old_si & !mask) | (attrs & mask);
+        if new_si == old_si {
+            return Ok(());
+        }
+        let compressed = new_si & COMPRESSED != 0;
+        let toggles = (old_si ^ new_si) & COMPRESSED != 0;
+        let dir = rec.flags & IS_DIR != 0;
+        if toggles && compressed && self.cs > data::MAX_COMPRESS_CLUSTER {
+            return Err(Error::unsupported(
+                "compression needs clusters of 4 KiB or less",
+            ));
+        }
+        let encrypted = rec
+            .attrs
+            .iter()
+            .any(|a| a.ty == attr::DATA && a.flags & attr::FLAG_ENCRYPTED != 0);
+        if toggles && encrypted {
+            return Err(refuse(
+                "This file is encrypted (EFS): it cannot be compressed or uncompressed",
+            ));
+        }
+        let now = self.now();
+        {
+            let l = self.file(n)?;
+            set_si_attributes(&mut l.rec, |_| new_si);
+            for a in &mut l.rec.attrs {
+                match (&mut a.value, a.ty) {
+                    (Value::Resident { data, .. }, attr::FILE_NAME) => {
+                        let mut v = NameValue::parse(data)?;
+                        v.attrs = (v.attrs & !mask) | (new_si & mask);
+                        *data = v.encode();
+                    }
+                    (_, attr::INDEX_ROOT) if toggles => {
+                        a.flags = (a.flags & !attr::FLAG_COMPRESSED)
+                            | if compressed { attr::FLAG_COMPRESSED } else { 0 };
+                    }
+                    _ => {}
+                }
+            }
+            touch_with(&mut l.rec, now, None);
+        }
+        let has_clusters = rec.attrs.iter().any(|a| {
+            a.ty == attr::DATA && a.name.is_empty() && matches!(a.value, Value::NonResident(_))
+        });
+        if toggles && !dir && has_clusters {
+            let src = old.ok_or_else(|| refuse("the file's data could not be opened"))?;
+            let mut reader = data::SourceRead::new(src);
+            let len = reader.len();
+            self.rewrite(
+                n,
+                &mut reader,
+                len,
+                None,
+                &mut |_| ControlFlow::Continue(()),
+                compressed,
+            )
+        } else {
+            self.sync_names(n)
+        }
     }
 
     // ---- turning the staged changes into writes ----
