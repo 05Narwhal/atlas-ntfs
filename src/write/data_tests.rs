@@ -686,3 +686,213 @@ fn the_writer_is_the_readers_inverse_on_a_cluster_size_of_4096() {
     assert_eq!(n, data.len());
     assert!(back == data);
 }
+
+/// One file of [`n5_tree`]: where, what it holds, and the Windows attribute
+/// names it must show.
+pub(crate) struct Expected {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub attributes: Vec<&'static str>,
+}
+
+fn sparse_spec(len: usize, hole: &std::ops::Range<usize>) -> NewFile {
+    NewFile {
+        len: len as u64,
+        holes: vec![hole.start as u64..hole.end as u64],
+        ..NewFile::default()
+    }
+}
+
+/// The bytes of `truth` outside `hole`, which is what the data reader of a
+/// file with that hole yields.
+fn compact(truth: &[u8], hole: &std::ops::Range<usize>) -> Vec<u8> {
+    let mut v = truth[..hole.start].to_vec();
+    v.extend_from_slice(&truth[hole.end..]);
+    v
+}
+
+fn with_compress(len: usize) -> NewFile {
+    NewFile {
+        len: len as u64,
+        compress: Some(true),
+        ..NewFile::default()
+    }
+}
+
+/// The files lane N's unit N5 puts on an image for the outside checkers
+/// (`ntfsfix`, `ntfscat`, `chkdsk`): inheritance, explicit compression, every
+/// kind of unit, an attribute list, the attribute toggles, both overwrites and
+/// sparse files. On clusters bigger than 4 KiB nothing is compressed.
+pub(crate) fn n5_tree(fs: &NtfsWrite, cs: u64) -> Vec<Expected> {
+    let compressible = cs <= 4096;
+    let mut out: Vec<Expected> = Vec::new();
+    let unit = usize::try_from(cs * if compressible { 16 } else { 1 }).unwrap();
+    let t = NewTimes::default();
+    let root = fs.root();
+    let comp = |on: bool| -> Vec<&'static str> {
+        if on && compressible {
+            vec!["Compressed"]
+        } else {
+            vec![]
+        }
+    };
+    let mut note = |path: &str, bytes: Vec<u8>, attrs: Vec<&'static str>| {
+        out.push(Expected {
+            path: path.to_owned(),
+            bytes,
+            attributes: attrs,
+        });
+    };
+    let put_in = |dir: NodeId, name: &str, bytes: &[u8]| {
+        fs.create_file(dir, name, &mut &bytes[..], bytes.len() as u64, &t, &mut go)
+            .unwrap()
+    };
+    // A compressed folder: everything made in it inherits.
+    let cdir = fs.create_dir(root, "compressed-dir", &t).unwrap();
+    let r = fs.set_attributes(cdir, FileAttributes(FileAttributes::COMPRESSED));
+    assert_eq!(r.is_ok(), compressible, "{r:?}");
+    let small = b"a small file in a compressed folder".to_vec();
+    put_in(cdir, "notes.txt", &small);
+    note("compressed-dir/notes.txt", small, comp(true));
+    let text_300k = text(300 * 1024);
+    put_in(cdir, "text-300k.txt", &text_300k);
+    note("compressed-dir/text-300k.txt", text_300k, comp(true));
+    let random_200k = random(200 * 1024, 11);
+    put_in(cdir, "random-200k.bin", &random_200k);
+    note("compressed-dir/random-200k.bin", random_200k, comp(true));
+    let zeros = vec![0u8; 1 << 20];
+    put_in(cdir, "zeros-1m.bin", &zeros);
+    note("compressed-dir/zeros-1m.bin", zeros, comp(true));
+    // Long and mixed: every kind of unit many times over, so the run list
+    // needs an attribute list.
+    let mut mixed = Vec::new();
+    let mut i = 0u64;
+    while mixed.len() < 30 << 20 {
+        match i % 4 {
+            0 => mixed.extend(text(unit + 123)),
+            1 => mixed.extend(vec![0u8; unit / 2 + 5]),
+            2 => mixed.extend(random(unit / 3 + 17, i)),
+            _ => mixed.extend(text(unit * 2 - 77)),
+        }
+        i += 1;
+    }
+    put_in(cdir, "mixed-30m.bin", &mixed);
+    note("compressed-dir/mixed-30m.bin", mixed, comp(true));
+    let sub = fs.create_dir(cdir, "sub", &t).unwrap();
+    let inner = text(100 * 1024);
+    put_in(sub, "inner.txt", &inner);
+    note("compressed-dir/sub/inner.txt", inner, comp(true));
+    // A plain folder: compression only where asked for.
+    let pdir = fs.create_dir(root, "plain-dir", &t).unwrap();
+    let explicit = text(200 * 1024);
+    fs.create_file_with(
+        pdir,
+        "explicit.txt",
+        &mut &explicit[..],
+        &with_compress(explicit.len()),
+        &mut go,
+    )
+    .unwrap();
+    note("plain-dir/explicit.txt", explicit, comp(true));
+    let toggled = text(200 * 1024);
+    let n = put_in(pdir, "toggled.txt", &toggled);
+    let on = fs.set_attributes(
+        n,
+        FileAttributes(FileAttributes::ARCHIVE | FileAttributes::COMPRESSED),
+    );
+    assert_eq!(on.is_ok(), compressible, "{on:?}");
+    note("plain-dir/toggled.txt", toggled, comp(true));
+    let untoggled = text(200 * 1024);
+    let n = fs
+        .create_file_with(
+            pdir,
+            "untoggled.txt",
+            &mut &untoggled[..],
+            &with_compress(untoggled.len()),
+            &mut go,
+        )
+        .unwrap();
+    fs.set_attributes(n, FileAttributes(FileAttributes::ARCHIVE))
+        .unwrap();
+    note("plain-dir/untoggled.txt", untoggled, vec![]);
+    let flags = b"read-only and hidden".to_vec();
+    let n = put_in(pdir, "flags.txt", &flags);
+    fs.set_attributes(
+        n,
+        FileAttributes(
+            FileAttributes::READ_ONLY | FileAttributes::HIDDEN | FileAttributes::ARCHIVE,
+        ),
+    )
+    .unwrap();
+    note("plain-dir/flags.txt", flags, vec!["ReadOnly", "Hidden"]);
+    let first = text(100 * 1024);
+    let n = fs
+        .create_file_with(
+            pdir,
+            "overwritten.txt",
+            &mut &first[..],
+            &with_compress(first.len()),
+            &mut go,
+        )
+        .unwrap();
+    let second = random(150 * 1024, 5);
+    fs.overwrite(n, &mut &second[..], second.len() as u64, &t, &mut go)
+        .unwrap();
+    note("plain-dir/overwritten.txt", second, comp(true));
+    // Sparse files: a hole of whole units, a hole smaller than a unit, a
+    // sparse file made plain, a file that is all hole.
+    let hole = (10 * unit)..(26 * unit);
+    let total = 40 * unit + 321;
+    let mut truth = random(total, 77);
+    truth[hole.clone()].fill(0);
+    let spec = sparse_spec(total, &hole);
+    fs.create_file_with(
+        pdir,
+        "sparse.bin",
+        &mut &compact(&truth, &hole)[..],
+        &spec,
+        &mut go,
+    )
+    .unwrap();
+    note("plain-dir/sparse.bin", truth.clone(), vec!["SparseFile"]);
+    let small_hole = 1000..(1000 + unit / 2);
+    let mut truth2 = random(8 * unit, 78);
+    truth2[small_hole.clone()].fill(0);
+    let spec = sparse_spec(truth2.len(), &small_hole);
+    fs.create_file_with(
+        pdir,
+        "small-hole.bin",
+        &mut &compact(&truth2, &small_hole)[..],
+        &spec,
+        &mut go,
+    )
+    .unwrap();
+    note("plain-dir/small-hole.bin", truth2, vec![]);
+    let n = fs
+        .create_file_with(
+            pdir,
+            "sparse-then-plain.bin",
+            &mut &compact(&truth, &hole)[..],
+            &sparse_spec(total, &hole),
+            &mut go,
+        )
+        .unwrap();
+    let plain = random(3 * unit, 79);
+    fs.overwrite(n, &mut &plain[..], plain.len() as u64, &t, &mut go)
+        .unwrap();
+    note("plain-dir/sparse-then-plain.bin", plain, vec![]);
+    let void_len = 2u64 << 20;
+    let spec = NewFile {
+        len: void_len,
+        holes: vec![0..void_len],
+        ..NewFile::default()
+    };
+    fs.create_file_with(pdir, "all-hole.bin", &mut &b""[..], &spec, &mut go)
+        .unwrap();
+    note(
+        "plain-dir/all-hole.bin",
+        vec![0u8; usize::try_from(void_len).unwrap()],
+        vec!["SparseFile"],
+    );
+    out
+}

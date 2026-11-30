@@ -156,6 +156,8 @@ fn check_inner(
     let records = mft.len().checked_div(rs as u64).unwrap_or(0);
     // Every record in use.
     let mut files: BTreeMap<u64, File> = BTreeMap::new();
+    // Extension records in use, and the base record each names.
+    let mut extensions: BTreeMap<u64, u64> = BTreeMap::new();
     for n in 0..records {
         let raw = match raw_record(&*mft, rs, n) {
             Ok(b) => b,
@@ -172,6 +174,11 @@ fn check_inner(
             .get(0x20..0x28)
             .and_then(|b| <[u8; 8]>::try_from(b).ok())
             .map_or(0, u64::from_le_bytes);
+        if raw.get(..4) == Some(b"FILE".as_slice()) && flags & IN_USE != 0 && base != 0 {
+            // An extension record: it belongs to the file it names.
+            extensions.insert(n, base & REF_MASK);
+            continue;
+        }
         if raw.get(..4) != Some(b"FILE".as_slice()) || flags & IN_USE == 0 || base != 0 {
             continue;
         }
@@ -266,7 +273,7 @@ fn check_inner(
             let set = bytes
                 .get((n / 8) as usize)
                 .is_some_and(|b| b >> (n % 8) & 1 != 0);
-            let used = files.contains_key(&n);
+            let used = files.contains_key(&n) || extensions.contains_key(&n);
             if used && !set {
                 r.add(
                     Kind::Corrupt,
@@ -278,6 +285,14 @@ fn check_inner(
                     format!("record {n} is marked used but is not in use"),
                 );
             }
+        }
+    }
+    for (ext, base) in &extensions {
+        if !files.contains_key(base) {
+            r.add(
+                Kind::Orphan,
+                format!("extension record {ext} belongs to record {base}, which is not in use"),
+            );
         }
     }
     // Link counts and folder indexes.
@@ -415,36 +430,55 @@ fn check_inner(
 /// The compressed and sparse invariants of one record's attributes (design
 /// §6.4, §6.5): the sizes the runs imply, whole units, the shape of every
 /// compressed unit, and the flags the record and its names repeat.
+/// One extent of a non-resident attribute: the attribute and its body.
+type Extent<'a> = (&'a record::Attr, &'a record::NonRes);
+
 fn check_data(r: &mut CheckReport, n: u64, rec: &Rec, cs: u64) {
     let unit_flags = attr::FLAG_COMPRESSED | 0x8000;
+    // One attribute is its extents joined in VCN order.
+    let mut groups: BTreeMap<(u32, Vec<u16>), Vec<Extent<'_>>> = BTreeMap::new();
     for a in &rec.attrs {
-        let Value::NonResident(nr) = &a.value else {
+        if let Value::NonResident(nr) = &a.value {
+            groups
+                .entry((a.ty, a.name.clone()))
+                .or_default()
+                .push((a, nr));
+        }
+    }
+    for ((ty, _), mut extents) in groups {
+        extents.sort_by_key(|(_, nr)| nr.start_vcn);
+        let Some(&(a, nr)) = extents.first() else {
             continue;
         };
-        let covered = nr.clusters().saturating_mul(cs);
-        let kept: u64 = nr
-            .runs
+        let what = format!("record {n} attribute {ty:#x}");
+        if nr.start_vcn != 0 {
+            r.add(Kind::Corrupt, format!("{what}: no extent starts at VCN 0"));
+            continue;
+        }
+        let runs: Vec<crate::runs::Run> = extents
+            .iter()
+            .flat_map(|(_, x)| x.runs.iter().cloned())
+            .collect();
+        let clusters = runs.iter().fold(0u64, |t, x| t.saturating_add(x.len));
+        let covered = clusters.saturating_mul(cs);
+        let kept: u64 = runs
             .iter()
             .filter(|x| x.lcn.is_some())
             .fold(0u64, |t, x| t.saturating_add(x.len))
             .saturating_mul(cs);
-        let what = format!("record {n} attribute {:#x}", a.ty);
-        if nr.start_vcn == 0 && nr.init > nr.real {
+        if nr.init > nr.real {
             r.add(
                 Kind::Corrupt,
                 format!("{what}: initialized size is past the data size"),
             );
         }
         if a.flags & unit_flags == 0 {
-            if nr.start_vcn == 0 && nr.compressed.is_some_and(|c| c != 0) {
+            if nr.compressed.is_some_and(|c| c != 0) {
                 r.add(
                     Kind::Orphan,
                     format!("{what}: has a compressed size but no flag"),
                 );
             }
-            continue;
-        }
-        if nr.start_vcn != 0 {
             continue;
         }
         // A sparse stream on clusters bigger than 4 KiB has exponent 0 (one
@@ -457,7 +491,7 @@ fn check_data(r: &mut CheckReport, n: u64, rec: &Rec, cs: u64) {
             continue;
         }
         let unit = 1u64.checked_shl(u32::from(nr.unit_shift)).unwrap_or(0);
-        if unit == 0 || nr.clusters().checked_rem(unit) != Some(0) {
+        if unit == 0 || clusters.checked_rem(unit) != Some(0) {
             r.add(
                 Kind::Corrupt,
                 format!("{what}: the runs do not cover whole units"),
@@ -488,7 +522,7 @@ fn check_data(r: &mut CheckReport, n: u64, rec: &Rec, cs: u64) {
             // Per unit: the clusters that have a location come first.
             let mut vcn = 0u64;
             let mut seen_hole = false;
-            for x in &nr.runs {
+            for x in &runs {
                 let mut at = x.vcn;
                 let end = x.vcn.saturating_add(x.len);
                 if x.vcn != vcn {

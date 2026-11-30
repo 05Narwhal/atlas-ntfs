@@ -12,7 +12,7 @@ use super::engine_tests::opts;
 use super::record::{NonRes, Rec, Value};
 use crate::attr;
 use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes, Stream};
-use atlas_fs_core::io::block::{BlockSource, MemSource, MemTarget};
+use atlas_fs_core::io::block::{MemSource, MemTarget};
 
 fn partition(path: &str) -> Vec<u8> {
     let file = std::fs::read(path).expect("the VHD reads");
@@ -183,5 +183,112 @@ fn compressed_copy_speed() {
             data.len() as f64 / secs / 1e6,
             std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
         );
+    }
+}
+
+fn sha(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Writes unit N5's tree into the image named by `Y3_N5_IMAGE` (made by
+/// `mkntfs`) and a manifest of `path<TAB>length<TAB>sha256` to
+/// `Y3_N5_IMAGE.manifest`, for `ntfsfix -n`, `ntfsls` and `ntfscat` in WSL.
+#[test]
+#[ignore = "needs an image made by mkntfs: set Y3_N5_IMAGE"]
+fn write_the_n5_tree_into_a_mkntfs_image() {
+    let Ok(path) = std::env::var("Y3_N5_IMAGE") else {
+        return;
+    };
+    let target = Arc::new(
+        atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).expect("opens"),
+    );
+    let fs = mount_writable(target, super::engine::WriteOptions::default()).expect("mounts");
+    let cs = u64::from(fs.reader.read().unwrap().geo.cluster_size);
+    let files = super::data_tests::n5_tree(&fs, cs);
+    fs.close().unwrap();
+    let manifest: String = files
+        .iter()
+        .map(|f| {
+            format!(
+                "{}	{}	{}
+",
+                f.path,
+                f.bytes.len(),
+                sha(&f.bytes)
+            )
+        })
+        .collect();
+    std::fs::write(format!("{path}.manifest"), manifest).unwrap();
+    let src = atlas_fs_core::io::file::FileSource::open(std::path::Path::new(&path)).unwrap();
+    let r = crate::check::check(Arc::new(src));
+    assert!(r.is_clean(), "{:?}", r.problems);
+}
+
+/// Copies Windows-made base VHDs into the chkdsk queue and writes unit N5's
+/// tree into the copies (4 KiB clusters: compression and sparse files; 64 KiB:
+/// sparse files only), with an `expect.json` that names the Windows
+/// attributes. `Y3_N3_BASES=<bases dir> Y3_N3_QUEUE=<queue dir>`.
+#[test]
+#[ignore = "needs the Windows-made bases: set Y3_N3_BASES and Y3_N3_QUEUE"]
+fn write_the_n5_tree_into_copies_of_windows_bases() {
+    use atlas_fs_core::io::block::WritableSlice;
+    let (Ok(bases), Ok(queue)) = (std::env::var("Y3_N3_BASES"), std::env::var("Y3_N3_QUEUE"))
+    else {
+        return;
+    };
+    for base in ["base-4k", "base-64k", "compressed-folder"] {
+        let src = std::path::Path::new(&bases).join(format!("{base}.vhd"));
+        let dst = std::path::Path::new(&queue).join(format!("n5-{base}.vhd"));
+        std::fs::copy(&src, &dst).expect("copies the base");
+        let file = std::fs::read(&dst).expect("reads");
+        let at = (0..file.len().min(16 << 20) / 512)
+            .map(|i| i * 512)
+            .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))
+            .expect("an NTFS boot sector");
+        let sectors = u64::from_le_bytes(file[at + 0x28..at + 0x30].try_into().unwrap());
+        let bps = u64::from(u16::from_le_bytes(
+            file[at + 0x0B..at + 0x0D].try_into().unwrap(),
+        ));
+        let len = (sectors + 1) * bps;
+        drop(file);
+        let whole = Arc::new(atlas_fs_core::io::file::FileTarget::open(&dst).expect("opens"));
+        let part = Arc::new(WritableSlice::new(whole, at as u64, len).expect("slice"));
+        let fs = mount_writable(part, super::engine::WriteOptions::default())
+            .expect("a Windows volume mounts for writing");
+        let cs = u64::from(fs.reader.read().unwrap().geo.cluster_size);
+        let files = super::data_tests::n5_tree(&fs, cs);
+        fs.close().unwrap();
+        let entries: Vec<String> = files
+            .iter()
+            .map(|f| {
+                let attrs: Vec<String> = f.attributes.iter().map(|a| format!("\"{a}\"")).collect();
+                format!(
+                    "{{ \"path\": \"{}\", \"size\": {}, \"sha256\": \"{}\", \"attributes\": [{}] }}",
+                    f.path,
+                    f.bytes.len(),
+                    sha(&f.bytes),
+                    attrs.join(", ")
+                )
+            })
+            .collect();
+        let json = format!(
+            "{{
+  \"name\": \"n5-{base}\",
+  \"unit\": \"N5\",
+  \"note\": \"written by atlas-ntfs write::data into a copy of {base}: compressed folder and files (inheritance, explicit, toggles, overwrite), sparse files, a 30 MB file whose run list needs an attribute list\",
+  \"files\": [
+    {}
+  ]
+}}
+",
+            entries.join(",
+    ")
+        );
+        std::fs::write(dst.with_extension("expect.json"), json).unwrap();
+        let src = atlas_fs_core::io::file::FileSource::open(&dst).unwrap();
+        let _ = src;
     }
 }
