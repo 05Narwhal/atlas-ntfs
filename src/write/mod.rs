@@ -61,3 +61,5 @@ mod usn_tests;
 mod volume_tests;
 #[cfg(test)]
 mod windows_tests;
+#[cfg(test)]
+mod z_tests;
