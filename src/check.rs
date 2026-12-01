@@ -159,6 +159,111 @@ fn load(
     Ok((record::flatten(base, exts)?, list_runs))
 }
 
+/// `$Extend\$Reparse:$R` against the reparse points and `$ObjId:$O` against
+/// the object ids: every entry leads to a record that has that tag or id, and
+/// every such record has its entry. A crash may leave either side alone.
+fn check_views(
+    fs: &crate::Ntfs,
+    source: &Arc<dyn BlockSource>,
+    files: &BTreeMap<u64, File>,
+    r: &mut CheckReport,
+) -> Result<()> {
+    let sizes = (
+        u64::from(fs.geo.cluster_size),
+        fs.geo.record_size as usize,
+        u64::from(fs.geo.index_block_size),
+    );
+    for (child, name) in [("$Reparse", "$R"), ("$ObjId", "$O")] {
+        let Some((_, n)) = crate::write::extend_children(fs)?
+            .into_iter()
+            .find(|(have, _)| have.eq_ignore_ascii_case(child))
+        else {
+            continue;
+        };
+        let Some(index) = files.get(&n) else {
+            continue;
+        };
+        let units: Vec<u16> = name.encode_utf16().collect();
+        if index.rec.find(attr::INDEX_ROOT, &units).is_none() {
+            continue;
+        }
+        let (mut w, _) = open_index_within(
+            &index.rec,
+            n,
+            source.clone(),
+            sizes,
+            fs.upcase.clone(),
+            name,
+            sizes.1,
+        )?;
+        for t in w.check()? {
+            r.add(Kind::Corrupt, format!("{child}:{name}: {t}"));
+        }
+        // What the entries say: the record, and the tag or id.
+        let mut listed: BTreeSet<(u64, Vec<u8>)> = BTreeSet::new();
+        for e in w.entries(usize::MAX)? {
+            let found = if name == "$R" {
+                crate::le::u64_at(&e.key, 4)
+                    .ok()
+                    .zip(e.key.get(..4))
+                    .map(|(file, tag)| (file, tag.to_vec()))
+            } else {
+                crate::le::u64_at(&e.data, 0)
+                    .ok()
+                    .map(|file| (file, e.key.to_vec()))
+            };
+            match found {
+                Some(x) => {
+                    listed.insert(x);
+                }
+                None => r.add(Kind::Corrupt, format!("{child}:{name} has a short entry")),
+            }
+        }
+        let mut have: BTreeSet<(u64, Vec<u8>)> = BTreeSet::new();
+        for (m, f) in files {
+            let value = if name == "$R" {
+                reparse_head(&f.rec, source, sizes.0)
+            } else {
+                crate::write::links::object_id(&f.rec).map(|id| id.to_vec())
+            };
+            if let Some(v) = value
+                && *m >= 24
+            {
+                have.insert((crate::write::record::file_ref(*m, f.rec.seq), v));
+            }
+        }
+        for (file, _) in listed.difference(&have) {
+            r.add(
+                Kind::Orphan,
+                format!(
+                    "{child}:{name} names record {}, which has no such attribute",
+                    file & REF_MASK
+                ),
+            );
+        }
+        for (file, _) in have.difference(&listed) {
+            r.add(
+                Kind::Orphan,
+                format!("record {} is not in {child}:{name}", file & REF_MASK),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The tag bytes of a record's `$REPARSE_POINT`.
+fn reparse_head(rec: &Rec, source: &Arc<dyn BlockSource>, cs: u64) -> Option<Vec<u8>> {
+    let a = rec.find(attr::REPARSE_POINT, &[])?;
+    match &a.value {
+        Value::Resident { data, .. } => data.get(..4).map(<[u8]>::to_vec),
+        Value::NonResident(nr) => {
+            let mut b = vec![0u8; 4];
+            stream::read(&**source, &nr.runs, cs, 0, &mut b).ok()?;
+            Some(b)
+        }
+    }
+}
+
 /// `$Secure` (design §10.1): both `$SDS` copies, `$SII` and `$SDH` against
 /// each other, and every security id in use. A volume whose `$Secure` has no
 /// `$SII` (the writer takes no descriptor there) is not checked.
@@ -401,6 +506,7 @@ fn check_inner(
         }
     }
     check_secure(&fs, &source, &files, r)?;
+    check_views(&fs, &source, &files, r)?;
     // Link counts and folder indexes.
     let mut named: HashMap<(u64, u64), Vec<NameValue>> = HashMap::new();
     for (n, f) in &files {

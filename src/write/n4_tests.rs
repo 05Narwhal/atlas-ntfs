@@ -14,9 +14,13 @@ use super::engine_tests::{Cut, opts, put, read};
 use super::fixture::Fixture;
 use super::links;
 use super::names::NameValue;
+use super::record::{Attr, Value, file_ref};
 use crate::Ntfs;
 use atlas_fs_core::error::Error;
-use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes, NodeId, Stream};
+use atlas_fs_core::fs::{
+    DirBatch, DirProgress, FileSystem, FileSystemWrite, LinkKind, NewTimes, NodeId, NodeKind,
+    Stream,
+};
 use atlas_fs_core::io::block::MemTarget;
 
 pub(super) fn fixture() -> Fixture {
@@ -739,6 +743,444 @@ fn streams_work_in_a_batch() {
     assert_eq!(stream_names(&fs, d), ["b"]);
     fs.close().unwrap();
     assert_clean(&f, &t);
+}
+
+// ---- links to other paths, object ids ----
+
+fn linked() -> Fixture {
+    Fixture {
+        obj_id: true,
+        ..big()
+    }
+}
+
+pub(super) fn make_link(
+    fs: &dyn FileSystemWrite,
+    parent: NodeId,
+    name: &str,
+    target: &str,
+    kind: LinkKind,
+) -> atlas_fs_core::error::Result<NodeId> {
+    fs.create_link(parent, name, target, kind, &NewTimes::default())
+}
+
+const FILE_LINK: LinkKind = LinkKind::Symlink { directory: false };
+const DIR_LINK: LinkKind = LinkKind::Symlink { directory: true };
+
+/// The entries of `$R` (tag, record) or `$O` (record).
+fn view_entries(fs: &NtfsWrite, name: &str) -> Vec<(u32, u64)> {
+    let mut v = fs.lock();
+    let n = if name == "$R" {
+        v.reparse_index.unwrap()
+    } else {
+        v.objid_index.unwrap()
+    };
+    let mut out = Vec::new();
+    v.transact(&fs.reader, |v| {
+        let d = v.view_index(n, name)?;
+        for e in d.w.entries(usize::MAX)? {
+            out.push(if name == "$R" {
+                let tag = u32::from_le_bytes(e.key[..4].try_into().unwrap());
+                let file = u64::from_le_bytes(e.key[4..12].try_into().unwrap());
+                (tag, file & 0xFFFF_FFFF)
+            } else {
+                let file = u64::from_le_bytes(e.data[..8].try_into().unwrap());
+                (0, file & 0xFFFF_FFFF)
+            });
+        }
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+/// Gives `n` an object id, as `fsutil objectid create` does.
+fn give_object_id(fs: &NtfsWrite, n: NodeId, id: [u8; 16]) {
+    let mut v = fs.lock();
+    let index = v.objid_index.unwrap();
+    v.transact(&fs.reader, |v| {
+        let l = v.file(n.0)?;
+        l.rec
+            .add(Attr::resident(links::OBJECT_ID, "", id.to_vec()))?;
+        let reference = file_ref(n.0, l.rec.seq);
+        let d = v.view_index(index, "$O")?;
+        d.w.insert(links::object_id_entry(id, reference))?;
+        d.adds = true;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Makes the item a reparse point of `tag` that is no link (deduplication,
+/// WOF), with the value in clusters when `outside`.
+fn give_reparse(fs: &NtfsWrite, n: NodeId, tag: u32, outside: bool) {
+    let mut value = tag.to_le_bytes().to_vec();
+    value.extend_from_slice(&[8, 0, 0, 0]);
+    value.resize(if outside { 3000 } else { 16 }, 1);
+    let mut v = fs.lock();
+    let index = v.reparse_index.unwrap();
+    v.transact(&fs.reader, |v| {
+        let a = if outside {
+            let stored = v.store_data(
+                &mut &value[..],
+                value.len() as u64,
+                0,
+                &mut go,
+                &super::data::DataOpts {
+                    holes: &[],
+                    compress: false,
+                },
+            )?;
+            let mut a = v.data_attr(stored);
+            a.ty = crate::attr::REPARSE_POINT;
+            a
+        } else {
+            links::reparse_attr(value.clone())
+        };
+        let l = v.file(n.0)?;
+        l.rec.add(a)?;
+        super::ops::set_si_attributes(&mut l.rec, |a| a | 0x400);
+        let reference = file_ref(n.0, l.rec.seq);
+        let d = v.view_index(index, "$R")?;
+        d.w.insert(links::reparse_entry(tag, reference))?;
+        d.adds = true;
+        Ok(())
+    })
+    .unwrap();
+}
+
+const WOF: u32 = 0x8000_0017;
+
+fn listed_kind(fs: &dyn FileSystem, dir: NodeId, name: &str) -> NodeKind {
+    let mut stream = fs.read_dir(dir).unwrap();
+    let mut batch = DirBatch::default();
+    loop {
+        let more = stream.next_batch(&mut batch, 1000).unwrap();
+        if let Some(e) = batch.iter().find(|e| e.name == name) {
+            return e.kind;
+        }
+        assert!(more == DirProgress::More, "{name} is not listed");
+    }
+}
+
+#[test]
+fn links_to_paths_are_read_back_and_indexed() {
+    for dos_names in [false, true] {
+        let f = linked();
+        let (fs, t) = mounted(&f);
+        fs.lock().dos_names = dos_names;
+        let root = fs.root();
+        let d = dir(&fs, root, "d");
+        put(&fs, d, "target.txt", b"x");
+        let made = [
+            (
+                "a symbolic link",
+                "d\\target.txt",
+                FILE_LINK,
+                "d\\target.txt",
+            ),
+            (
+                "absolute.lnk",
+                "C:/other/file",
+                FILE_LINK,
+                "C:\\other\\file",
+            ),
+            ("to a folder", "d", DIR_LINK, "d"),
+            ("junction", "D:\\data", LinkKind::Junction, "D:\\data"),
+        ];
+        let mut nodes = Vec::new();
+        for (name, target, kind, _) in made {
+            nodes.push(make_link(&fs, root, name, target, kind).unwrap());
+        }
+        for ((name, _, _, want), node) in made.iter().zip(&nodes) {
+            let m = fs.metadata(*node).unwrap();
+            assert_eq!(m.kind, NodeKind::Symlink, "{name}");
+            assert_eq!(m.link_target.as_deref(), Some(*want), "{name}");
+            assert_eq!(listed_kind(&fs, root, name), NodeKind::Symlink);
+        }
+        let mut have: Vec<(u32, u64)> = view_entries(&fs, "$R");
+        have.sort_unstable();
+        let mut want = vec![
+            (0xA000_000C, nodes[0].0),
+            (0xA000_000C, nodes[1].0),
+            (0xA000_000C, nodes[2].0),
+            (0xA000_0003, nodes[3].0),
+        ];
+        want.sort_unstable();
+        assert_eq!(have, want);
+        // A move keeps it a link; the key does not change.
+        fs.rename(nodes[0], d, "moved link with a long name")
+            .unwrap();
+        assert_eq!(
+            listed_kind(&fs, d, "moved link with a long name"),
+            NodeKind::Symlink
+        );
+        fs.rename(nodes[3], d, "junction").unwrap();
+        assert_eq!(listed_kind(&fs, d, "junction"), NodeKind::Symlink);
+        assert_eq!(view_entries(&fs, "$R").len(), 4);
+        fs.close().unwrap();
+        assert_clean(&f, &t);
+        for n in nodes {
+            fs.remove(n).unwrap();
+        }
+        assert_eq!(view_entries(&fs, "$R"), []);
+        fs.close().unwrap();
+        assert_clean(&f, &t);
+    }
+}
+
+#[test]
+fn a_name_that_lost_its_tag_keeps_the_link_on_a_move() {
+    // Windows leaves the record's `$FILE_NAME` with the attributes and tag
+    // the item had before it became a link; the folder's entry is right.
+    let f = linked();
+    let (fs, t) = mounted(&f);
+    let root = fs.root();
+    let n = make_link(&fs, root, "old", "elsewhere", FILE_LINK).unwrap();
+    {
+        let mut v = fs.lock();
+        v.transact(&fs.reader, |v| {
+            for a in &mut v.file(n.0)?.rec.attrs {
+                if a.ty == crate::attr::FILE_NAME
+                    && let Value::Resident { data, .. } = &mut a.value
+                {
+                    let mut name = NameValue::parse(data)?;
+                    (name.attrs, name.reparse_tag, name.real) = (0x20, 0, 77);
+                    *data = name.encode();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    fs.rename(n, root, "new").unwrap();
+    assert_eq!(listed_kind(&fs, root, "new"), NodeKind::Symlink);
+    assert_eq!(names_of(&fs, n)[0].reparse_tag, 0xA000_000C);
+    assert_eq!(names_of(&fs, n)[0].real, 0);
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+}
+
+#[test]
+fn other_reparse_points_and_object_ids_move_and_go() {
+    for outside in [false, true] {
+        let f = linked();
+        let (fs, t) = mounted(&f);
+        let root = fs.root();
+        let d = dir(&fs, root, "d");
+        let file = put(&fs, root, "wof", &payload());
+        give_reparse(&fs, file, WOF, outside);
+        let tracked = put(&fs, root, "tracked", b"t");
+        give_object_id(&fs, tracked, [7; 16]);
+        // Content, streams, links and attributes stay refused.
+        assert!(
+            fs.overwrite(file, &mut &b"n"[..], 1, &NewTimes::default(), &mut go)
+                .is_err()
+        );
+        assert!(write_stream(&fs, file, "s", b"v").is_err());
+        assert!(fs.link(file, d, "second").is_err());
+        let s = fs.write_support(file);
+        assert!(s.rename.is_yes() && s.remove.is_yes() && !s.overwrite.is_yes());
+        fs.rename(file, d, "wof-moved").unwrap();
+        fs.rename(tracked, d, "tracked-moved").unwrap();
+        assert_eq!(view_entries(&fs, "$R"), [(WOF, file.0)]);
+        assert_eq!(view_entries(&fs, "$O"), [(0, tracked.0)]);
+        fs.close().unwrap();
+        assert_clean(&f, &t);
+        fs.remove(file).unwrap();
+        fs.remove(tracked).unwrap();
+        assert_eq!(view_entries(&fs, "$R"), []);
+        assert_eq!(view_entries(&fs, "$O"), []);
+        fs.close().unwrap();
+        assert_clean(&f, &t);
+    }
+}
+
+#[test]
+fn an_object_id_that_leads_elsewhere_is_left_alone() {
+    // Two records with one id (damage): removing one keeps the other's entry.
+    let f = linked();
+    let (fs, _) = mounted(&f);
+    let root = fs.root();
+    let a = put(&fs, root, "a", b"a");
+    let b = put(&fs, root, "b", b"b");
+    give_object_id(&fs, a, [9; 16]);
+    {
+        let mut v = fs.lock();
+        v.transact(&fs.reader, |v| {
+            v.file(b.0)?
+                .rec
+                .add(Attr::resident(links::OBJECT_ID, "", vec![9; 16]))?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    fs.remove(b).unwrap();
+    assert_eq!(view_entries(&fs, "$O"), [(0, a.0)]);
+}
+
+#[test]
+fn links_to_paths_are_refused_without_a_trace() {
+    let f = linked();
+    let (fs, t) = mounted(&f);
+    let root = fs.root();
+    put(&fs, root, "taken", b"x");
+    let j = make_link(&fs, root, "j", "C:\\x", LinkKind::Junction).unwrap();
+    fs.close().unwrap();
+    let before = t.snapshot();
+    let long = "x".repeat(400);
+    for (name, target, kind) in [
+        ("a", "", FILE_LINK),
+        ("a", "nul\0l", FILE_LINK),
+        ("a", long.as_str(), FILE_LINK),
+        ("a", "relative", LinkKind::Junction),
+        ("a", "\\\\server\\share", LinkKind::Junction),
+        ("a:b", "t", FILE_LINK),
+        ("CON", "t", DIR_LINK),
+    ] {
+        assert!(
+            matches!(
+                make_link(&fs, root, name, target, kind),
+                Err(Error::InvalidName { .. })
+            ),
+            "{name} -> {target}"
+        );
+    }
+    assert!(matches!(
+        make_link(&fs, root, "TAKEN", "t", FILE_LINK),
+        Err(Error::AlreadyExists { .. })
+    ));
+    // Nothing is made inside a link, and a link has no content.
+    assert!(make_link(&fs, j, "inside", "t", FILE_LINK).is_err());
+    assert!(fs.create_dir(j, "inside", &NewTimes::default()).is_err());
+    assert!(make_link(&fs, NodeId(11), "x", "t", FILE_LINK).is_err());
+    assert!(
+        fs.overwrite(j, &mut &b"n"[..], 1, &NewTimes::default(), &mut go)
+            .is_err()
+    );
+    assert_eq!(t.snapshot(), before);
+    // The longest target a record takes works.
+    let longest = "y".repeat(200);
+    let n = make_link(&fs, root, "long", &longest, FILE_LINK).unwrap();
+    assert_eq!(
+        fs.metadata(n).unwrap().link_target.as_deref(),
+        Some(longest.as_str())
+    );
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+}
+
+#[test]
+fn many_links_split_the_reparse_index_and_work_in_a_batch() {
+    let f = linked();
+    let (fs, t) = mounted(&f);
+    let root = fs.root();
+    let d = dir(&fs, root, "d");
+    fs.batch(&mut |w| {
+        for i in 0..120 {
+            make_link(w, d, &format!("l{i:03}"), "somewhere", FILE_LINK)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(view_entries(&fs, "$R").len(), 120);
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+    for i in (0..120).step_by(2) {
+        fs.remove(find(&fs, &format!("d/l{i:03}")).unwrap())
+            .unwrap();
+    }
+    assert_eq!(view_entries(&fs, "$R").len(), 60);
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+}
+
+#[test]
+fn a_damaged_link_or_index_never_panics() {
+    let setup = |fs: &NtfsWrite| {
+        make_link(fs, fs.root(), "l", "C:\\target", DIR_LINK).unwrap();
+    };
+    hostile_record(setup, "l", |fs, n| {
+        let _ = fs.rename(n, fs.root(), "m");
+        let _ = fs.remove(n);
+    });
+    // The `$Reparse` record itself (24 in the fixture).
+    let f = fixture();
+    let (fs, t) = mounted(&f);
+    setup(&fs);
+    let n = find(&fs, "l").unwrap();
+    fs.close().unwrap();
+    let image = t.snapshot();
+    let at = super::fixture::MFT_AT + 24 * 1024;
+    for offset in 0..600 {
+        for value in [0x00u8, 0x01, 0x7F, 0xFF] {
+            let mut damaged = image.clone();
+            damaged[at + offset] = value;
+            if let Ok(w) = mount_writable(Arc::new(MemTarget::new(damaged)), opts()) {
+                let _ = make_link(&w, w.root(), "new", "t", FILE_LINK);
+                let _ = w.remove(n);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cut_during_create_link_never_leaves_damage() {
+    for (kind, target) in [
+        (FILE_LINK, "d\\target"),
+        (DIR_LINK, "d"),
+        (LinkKind::Junction, "C:\\data"),
+    ] {
+        cuts(
+            &linked(),
+            |_| {},
+            |fs| make_link(fs, fs.root(), "link", target, kind).is_ok(),
+            |_, _| {},
+        );
+    }
+    // Into a `$R` that has to push its root down into a block.
+    for have in [20usize, 23, 24, 25] {
+        cuts(
+            &linked(),
+            |fs| {
+                let d = dir(fs, fs.root(), "d");
+                for i in 0..have {
+                    make_link(fs, d, &format!("l{i}"), "t", FILE_LINK).unwrap();
+                }
+            },
+            |fs| make_link(fs, fs.root(), "link", "t", FILE_LINK).is_ok(),
+            |_, _| {},
+        );
+    }
+}
+
+#[test]
+fn a_cut_during_a_move_or_removal_of_a_link_never_leaves_damage() {
+    let setup = |fs: &NtfsWrite| {
+        dir(fs, fs.root(), "d");
+        make_link(fs, fs.root(), "j", "C:\\data", LinkKind::Junction).unwrap();
+        let tracked = put(fs, fs.root(), "tracked", &payload());
+        give_object_id(fs, tracked, [3; 16]);
+        let wof = put(fs, fs.root(), "wof", &payload());
+        give_reparse(fs, wof, WOF, true);
+    };
+    for item in ["j", "tracked", "wof"] {
+        cuts(
+            &linked(),
+            setup,
+            |fs| {
+                let d = find(fs, "d").unwrap();
+                fs.rename(find(fs, item).unwrap(), d, "moved").is_ok()
+            },
+            |_, _| {},
+        );
+        cuts(
+            &linked(),
+            setup,
+            |fs| fs.remove(find(fs, item).unwrap()).is_ok(),
+            |_, _| {},
+        );
+    }
 }
 
 /// Our checker over Windows-made VHDs, read into memory:

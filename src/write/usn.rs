@@ -487,12 +487,18 @@ fn q_name() -> Vec<u16> {
 }
 
 impl Vol {
-    /// Finds `$UsnJrnl` and `$Quota` in `$Extend` and validates them (rule 2).
+    /// Finds `$Reparse`, `$ObjId`, `$UsnJrnl` and `$Quota` in `$Extend`, and
+    /// validates the last two (rule 2; the view indexes are checked as they
+    /// are opened).
     /// A journal the writer cannot keep right refuses the writable mount
     /// with the reason; a quota database is only read here.
     pub(crate) fn probe_extend(&mut self, fs: &crate::Ntfs) -> Result<()> {
         for (name, n) in super::volume::extend_children(fs)? {
-            if name.eq_ignore_ascii_case("$UsnJrnl") {
+            if name.eq_ignore_ascii_case("$Reparse") {
+                self.reparse_index = Some(n);
+            } else if name.eq_ignore_ascii_case("$ObjId") {
+                self.objid_index = Some(n);
+            } else if name.eq_ignore_ascii_case("$UsnJrnl") {
                 let l = self.load_file(n)?;
                 let has_max = l.rec.find(attr::DATA, &max_name()).is_some();
                 let has_j = l.rec.find(attr::DATA, &j_name()).is_some();

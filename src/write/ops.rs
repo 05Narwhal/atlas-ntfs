@@ -59,6 +59,7 @@ const P_NEW: u8 = 5;
 /// The index blocks and bitmap of a folder that is new in this transaction.
 const P_NEW_BLOCKS: u8 = 4;
 pub(crate) const P_MODIFIED: u8 = 20;
+const P_VIEWS: u8 = 25;
 const P_REMOVES: u8 = 30;
 const P_FREED: u8 = 40;
 /// Bytes each of `$Secure`'s two index roots may take. Record 9 holds two
@@ -124,11 +125,19 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
     if encrypted && matches!(what, What::Overwrite | What::Streams) {
         return Some("This file is encrypted (EFS): its content cannot be changed");
     }
+    // A reparse point may be renamed and removed; its content lives where it
+    // points, and the writer changes nothing else of it.
     if has(attr::REPARSE_POINT) {
-        return Some("This is a reparse point: not supported yet");
-    }
-    if matches!(what, What::Rename | What::Remove) && has(0x40) {
-        return Some("This file has an object id: not supported yet");
+        match what {
+            What::Rename | What::Remove => {}
+            What::Create => {
+                return Some("This is a link or reparse point: nothing can be made in it");
+            }
+            What::Overwrite => return Some("A link or reparse point has no content to replace"),
+            What::Attributes | What::Link | What::Streams => {
+                return Some("This is a reparse point: not supported yet");
+            }
+        }
     }
     // `rename` is given the item, not the name to change: with several names
     // there is no telling which. (`remove_name` takes the name.)
@@ -347,6 +356,18 @@ pub(crate) fn si_attributes(rec: &Rec) -> Option<u32> {
         Some(Value::Resident { data, .. }) => le32(data, 0x20),
         _ => None,
     }
+}
+
+/// A new item as `new_item` makes it.
+pub(crate) struct New<'a> {
+    pub is_dir: bool,
+    pub times: &'a NewTimes,
+    /// The unnamed data of a file.
+    pub stored: Option<Stored>,
+    /// The attributes of `$STANDARD_INFORMATION`.
+    pub si_attrs: u32,
+    /// The `$REPARSE_POINT` value of a link.
+    pub reparse: Option<Vec<u8>>,
 }
 
 /// What the file's data is, once streamed (before the record is built).
@@ -636,15 +657,18 @@ impl Vol {
 
     // ---- create ----
 
-    fn new_item(
-        &mut self,
-        parent: u64,
-        name: &str,
-        is_dir: bool,
-        times: &NewTimes,
-        stored: Option<Stored>,
-        si_attrs: u32,
-    ) -> Result<u64> {
+    pub(crate) fn new_item(&mut self, parent: u64, name: &str, item: New<'_>) -> Result<u64> {
+        let New {
+            is_dir,
+            times,
+            stored,
+            si_attrs,
+            reparse,
+        } = item;
+        let reparse_tag = match &reparse {
+            Some(value) => crate::le::u32_at(value, 0)?,
+            None => 0,
+        };
         let long = names::validate(name)?;
         let pref = self.parent_ref(parent)?;
         self.txn.mutating = true;
@@ -670,7 +694,7 @@ impl Vol {
                 } else {
                     0
                 },
-            reparse_tag: 0,
+            reparse_tag,
             namespace: 1,
             name: long.clone(),
         };
@@ -685,6 +709,9 @@ impl Vol {
             rec.add(links::file_name_attr(v))?;
         }
         rec.links = u16::try_from(values.len()).unwrap_or(u16::MAX);
+        if let Some(value) = reparse {
+            rec.add(links::reparse_attr(value))?;
+        }
         if is_dir {
             let root = self.empty_root(n, &rec)?;
             // A folder that is compressed says so on its index too (measured).
@@ -751,10 +778,13 @@ impl Vol {
         self.new_item(
             parent,
             name,
-            true,
-            times,
-            None,
-            if compressed { COMPRESSED } else { 0 },
+            New {
+                is_dir: true,
+                times,
+                stored: None,
+                si_attrs: if compressed { COMPRESSED } else { 0 },
+                reparse: None,
+            },
         )
     }
 
@@ -797,7 +827,17 @@ impl Vol {
         if stored.is_sparse() {
             bits |= SPARSE_FILE;
         }
-        self.new_item(parent, name, false, times, Some(stored), bits)
+        self.new_item(
+            parent,
+            name,
+            New {
+                is_dir: false,
+                times,
+                stored: Some(stored),
+                si_attrs: bits,
+                reparse: None,
+            },
+        )
     }
 
     pub(crate) fn name_free(&mut self, parent: u64, long: &[u16], shown: &str) -> Result<()> {
@@ -870,6 +910,7 @@ impl Vol {
             name: main.name.clone(),
             bit: reason::FILE_DELETE,
         });
+        self.drop_view_entries(n, &rec)?;
         let mut by_parent: BTreeMap<u64, Vec<NameValue>> = BTreeMap::new();
         for (_, v) in names {
             by_parent.entry(v.parent & REF_MASK).or_default().push(v);
@@ -971,7 +1012,7 @@ impl Vol {
             self.txn.mutating = true;
         }
         let plan = self.plan_names(new_parent, &long)?;
-        let base = current_name(
+        let mut base = current_name(
             &rec,
             &NameValue {
                 parent: pref,
@@ -980,6 +1021,10 @@ impl Vol {
                 ..old.clone()
             },
         );
+        if let Some(tag) = self.reparse_tag_of(&rec)? {
+            base.attrs |= attr::ATTR_REPARSE;
+            base.reparse_tag = tag;
+        }
         let values = Self::name_values(&plan, &long, &base);
         self.insert_names(new_parent, file_ref(n, rec.seq), &values, new_name)?;
         if !same {
@@ -1319,13 +1364,22 @@ impl Vol {
         };
         d.w.fit_root(limit)?;
         let ch = d.w.finish()?;
-        let prio = if d.adds { P_MODIFIED } else { P_REMOVES };
+        // `$Extend`'s view indexes: after the records, whatever changed.
+        let view = iname == "$R" || iname == "$O";
+        let prio = if view {
+            P_VIEWS
+        } else if d.adds {
+            P_MODIFIED
+        } else {
+            P_REMOVES
+        };
         // A folder made in this transaction (a batch fills it) has its blocks
         // on disk before its record: nothing points at either yet.
         let new_folder = self.txn.files.get(&n).is_some_and(|l| l.prio == P_NEW);
         let block_prio = match (secure, d.adds) {
             (true, _) => P_SECURE_BLOCKS,
             _ if new_folder => P_NEW_BLOCKS,
+            _ if view => P_VIEWS,
             (false, true) => 10,
             (false, false) => P_REMOVES,
         };

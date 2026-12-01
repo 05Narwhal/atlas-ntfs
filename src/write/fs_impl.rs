@@ -262,6 +262,21 @@ impl FileSystemWrite for NtfsWrite {
         v.transact(&self.reader, |v| v.do_link(node.0, new_parent.0, name))
     }
 
+    fn create_link(
+        &self,
+        parent: NodeId,
+        name: &str,
+        target: &str,
+        kind: LinkKind,
+        times: &NewTimes,
+    ) -> Result<NodeId> {
+        let mut v = self.lock();
+        v.transact(&self.reader, |v| {
+            v.do_create_link(parent.0, name, target, kind, times)
+        })
+        .map(NodeId)
+    }
+
     fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
         self.lock().commit_pending(&self.reader)?;
         // The item the name is of, for the room its record needs (a missing

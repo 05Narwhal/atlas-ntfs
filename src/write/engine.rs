@@ -159,6 +159,9 @@ pub(crate) struct Vol {
     pub usn: Option<u64>,
     /// The record of `$Quota` when quota tracking is on.
     pub quota: Option<u64>,
+    /// The records of `$Extend\$Reparse` (`$R`) and `$ObjId` (`$O`).
+    pub reparse_index: Option<u64>,
+    pub objid_index: Option<u64>,
     /// The out-of-date flag is not yet set on disk.
     pub quota_pending: bool,
     /// The running transaction sets it.
@@ -253,6 +256,8 @@ impl Vol {
             mft_grew: false,
             usn: None,
             quota: None,
+            reparse_index: None,
+            objid_index: None,
             quota_pending: false,
             quota_staged: false,
             secure: None,

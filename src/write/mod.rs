@@ -25,11 +25,13 @@ pub mod mft;
 pub mod names;
 pub mod ops;
 pub mod record;
+mod reparse_ops;
 pub mod runs;
 pub mod stream;
 mod stream_ops;
 pub(crate) mod usn;
 pub mod volume;
+pub(crate) use volume::extend_children;
 
 pub use engine::{NtfsWrite, WriteOptions, mount_writable};
 

@@ -16,7 +16,7 @@
 //! | 40 to 55 | `$LogFile`, 16 KiB |
 //! | 56 to 183 | `$UpCase` |
 //! | 184 | `$Secure:$SDS` |
-//! | 185 | `$Extend\$Reparse:$R` |
+//! | 185 | a stream of `$Extend\$Reparse` |
 //!
 //! After the last cluster comes the backup boot sector.
 
@@ -37,6 +37,7 @@ pub(crate) const MFT_AT: usize = 4 * CLUSTER;
 const LOG_AT: usize = 40 * CLUSTER;
 const UPCASE_AT: usize = 56 * CLUSTER;
 /// Record numbers.
+const R_OBJID: usize = 23;
 const R_REPARSE: usize = 24;
 const R_HIBER: usize = 25;
 const R_USN: usize = 26;
@@ -68,6 +69,8 @@ pub(crate) struct Fixture {
     /// [`CLUSTERS`] (`$Secure:$SDS` alone takes 257 of them).
     pub clusters: usize,
     pub extend_reparse: bool,
+    /// `$Extend\$ObjId` with an empty `$O` (record 23).
+    pub obj_id: bool,
     /// Clusters whose `$Bitmap` bit is cleared.
     pub clear_clusters: Vec<usize>,
     /// Records whose `$MFT:$BITMAP` bit is cleared.
@@ -114,6 +117,7 @@ impl Default for Fixture {
             root_own: None,
             clusters: CLUSTERS,
             extend_reparse: true,
+            obj_id: false,
             clear_clusters: Vec::new(),
             clear_records: Vec::new(),
             mirror_differs: false,
@@ -218,6 +222,9 @@ impl Fixture {
         let dir_attrs = 0x1000_0000;
         let mut used_records: Vec<usize> = (0..=11).collect();
         used_records.push(R_REPARSE);
+        if self.obj_id {
+            used_records.push(R_OBJID);
+        }
         if self.hiberfil.is_some() {
             used_records.push(R_HIBER);
         }
@@ -339,6 +346,22 @@ impl Fixture {
         }
         records[10] = plain(10, &[std_info(0x6), data(128, 56, self.upcase_size, 2)]);
         let mut extend_entries = Vec::new();
+        if self.obj_id {
+            extend_entries.push(entry(
+                u64::try_from(R_OBJID).unwrap(),
+                Some(&file_name(11, "$ObjId", 3, 0, 0x6)),
+                None,
+            ));
+            records[R_OBJID] = Some(record(
+                u32::try_from(R_OBJID).unwrap(),
+                1,
+                0,
+                &[
+                    std_info(0x6),
+                    resident(0x90, "$O", &empty_view_root(0x13), 2),
+                ],
+            ));
+        }
         if self.quota.is_some() {
             extend_entries.push(entry(
                 u64::try_from(R_QUOTA).unwrap(),
@@ -377,13 +400,16 @@ impl Fixture {
                 0,
                 &[
                     std_info(0x6),
+                    // Not a thing a volume has: a stream, so that a metadata
+                    // file of `$Extend` owns a cluster (the preflight's test).
                     nonresident(
-                        0xA0,
-                        "$R",
+                        0x80,
+                        "held",
                         run_header(1, 1024),
                         &mapping_pairs(&[(1, Some(185))]),
                         2,
                     ),
+                    resident(0x90, "$R", &empty_view_root(0x13), 3),
                 ],
             ));
         }
