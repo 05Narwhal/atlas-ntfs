@@ -31,7 +31,7 @@ use crate::security::SECURE_RECORD;
 use crate::security::write::P_SECURE_BLOCKS;
 use crate::upcase::Upcase;
 use atlas_fs_core::error::{Error, Location, Result};
-use atlas_fs_core::fs::{NewTimes, Timestamp};
+use atlas_fs_core::fs::{NewTimes, SetTimes, Timestamp};
 use atlas_fs_core::io::block::BlockSource;
 
 const STRUCTURE: &str = "NTFS write";
@@ -1155,6 +1155,48 @@ impl Vol {
         } else {
             self.sync_names(n)
         }
+    }
+
+    /// `set_times`: the four dates of `$STANDARD_INFORMATION` and of the
+    /// names, which the folders' indexes repeat. `None` leaves a date as it
+    /// is, the record's change date included.
+    pub(crate) fn do_set_times(&mut self, n: u64, times: &SetTimes) -> Result<()> {
+        // In the order both attributes store them.
+        let new = [times.created, times.modified, times.changed, times.accessed].map(ticks_of);
+        if new.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let up = self.up.clone();
+        let rec = self.file(n)?.rec.clone();
+        if let Some(why) = restriction(&rec, What::Attributes, &up) {
+            return Err(refuse(why));
+        }
+        // From here a failure leaves a staged record that a batch cannot
+        // take back on its own.
+        self.txn.mutating = true;
+        for a in &mut self.file(n)?.rec.attrs {
+            match (&mut a.value, a.ty) {
+                (Value::Resident { data, .. }, attr::STANDARD_INFORMATION)
+                    if data.len() >= 0x20 =>
+                {
+                    for (at, t) in [0x00, 0x08, 0x10, 0x18].into_iter().zip(new) {
+                        if let Some(t) = t {
+                            put(data, at, &t.to_le_bytes());
+                        }
+                    }
+                }
+                (Value::Resident { data, .. }, attr::FILE_NAME) => {
+                    let mut v = NameValue::parse(data)?;
+                    for (old, t) in v.times.iter_mut().zip(new) {
+                        *old = t.unwrap_or(*old);
+                    }
+                    *data = v.encode();
+                }
+                _ => {}
+            }
+        }
+        self.usn_note_file(n, reason::BASIC_INFO_CHANGE)?;
+        self.sync_names(n)
     }
 
     // ---- turning the staged changes into writes ----

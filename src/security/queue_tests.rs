@@ -13,7 +13,9 @@ use super::tests::{ace, acl, descriptor, sid};
 use super::{Descriptor, Sid, ace_flags, ace_type};
 use crate::write::engine::{NtfsWrite, mount_writable};
 use crate::write::engine_tests::put;
-use atlas_fs_core::fs::{ApplySecurity, FileSystem, FileSystemWrite, NewTimes, NodeId};
+use atlas_fs_core::fs::{
+    ApplySecurity, FileSystem, FileSystemWrite, NewTimes, NodeId, SetTimes, Timestamp,
+};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, WritableSlice};
 use atlas_fs_core::io::file::FileTarget;
 
@@ -257,6 +259,53 @@ fn write_security_images_for_windows() {
             ]
         },
     );
+
+    for (base, name) in [("usn-on", "s5-times-usn"), ("8dot3-on", "s5-times-83")] {
+        let usn: &[&str] = if base == "usn-on" {
+            &["Basic info change"]
+        } else {
+            &[]
+        };
+        let note = "dates set after the items were made and the folders filled: a name with a short name, a non-resident file, two folders";
+        image(dirs, (base, name), note, usn, |fs| {
+            // 2001-09-09 and 2004-11-09, in FILETIME ticks as the script reads them.
+            let times = SetTimes {
+                created: Some(Timestamp::from_unix(1_000_000_000, 0)),
+                modified: Some(Timestamp::from_unix(1_100_000_000, 0)),
+                accessed: Some(Timestamp::from_unix(1_200_000_000, 0)),
+                changed: Some(Timestamp::from_unix(1_300_000_000, 0)),
+            };
+            let big = vec![b'z'; 100_000];
+            let top = dir(fs, fs.root(), "s5-times");
+            let sub = dir(fs, top, "sub");
+            let long = put(fs, sub, "a long name that needs a short one.txt", b"long");
+            let data = put(fs, top, "big.bin", &big);
+            let deep = put(fs, sub, "deep.txt", b"two levels");
+            for node in [long, data, deep, sub, top] {
+                fs.set_times(node, &times).expect("sets");
+            }
+            let dated = |entry: String| {
+                entry.replacen(
+                    "{ ",
+                    "{ \"created\": 126444736000000000, \"modified\": 127444736000000000, ",
+                    1,
+                )
+            };
+            [
+                entry("s5-times", None, &[]),
+                entry("s5-times/sub", None, &[]),
+                entry("s5-times/big.bin", Some(&big), &[]),
+                entry(
+                    "s5-times/sub/a long name that needs a short one.txt",
+                    Some(b"long"),
+                    &[],
+                ),
+                entry("s5-times/sub/deep.txt", Some(b"two levels"), &[]),
+            ]
+            .map(dated)
+            .to_vec()
+        });
+    }
 
     for (name, mode, note) in [
         (

@@ -128,8 +128,8 @@ impl FileSystemWrite for NtfsWrite {
 
     /// Many new items and renames with one commit per
     /// [`BATCH_OPS`](super::engine::BATCH_OPS): `create_dir`, `create_file`,
-    /// `create_file_with`, `rename` and `set_security` of one item are
-    /// staged; any other call commits what
+    /// `create_file_with`, `rename`, `set_times` and `set_security` of one
+    /// item are staged; any other call commits what
     /// is staged first. What is staged is not seen by reads until it is
     /// committed. An operation that fails after it began to change the volume
     /// (a full volume) drops the whole uncommitted group, and `batch` fails.
@@ -236,6 +236,11 @@ impl FileSystemWrite for NtfsWrite {
     fn remove(&self, node: NodeId) -> Result<()> {
         let mut v = self.lock();
         v.transact(&self.reader, |v| v.do_remove(node.0))
+    }
+
+    fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {
+        let mut v = self.lock();
+        v.transact(&self.reader, |v| v.do_set_times(node.0, times))
     }
 
     /// One item at a time: replacing the permissions of everything below a
@@ -419,8 +424,8 @@ impl FileSystemWrite for Batch<'_> {
     }
 
     fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {
-        self.flush()?;
-        self.0.set_times(node, times)
+        let mut v = self.0.lock();
+        v.batched(&self.0.reader, |v| v.do_set_times(node.0, times))
     }
 
     fn clone_file(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<NodeId> {

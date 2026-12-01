@@ -48,6 +48,8 @@ mod n7_tests;
 #[cfg(test)]
 mod placement_tests;
 #[cfg(test)]
+mod times_tests;
+#[cfg(test)]
 mod usn_tests;
 #[cfg(test)]
 mod volume_tests;

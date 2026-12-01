@@ -11,7 +11,9 @@ use super::engine::{BATCH_OPS, NtfsWrite, mount_writable};
 use super::engine_tests::{assert_clean_since, crash_cuts, opts, put, read, writable};
 use super::fixture::Fixture;
 use atlas_fs_core::error::{Error, Result};
-use atlas_fs_core::fs::{FileAttributes, FileSystem, FileSystemWrite, NewTimes, NodeId};
+use atlas_fs_core::fs::{
+    FileAttributes, FileSystem, FileSystemWrite, NewTimes, NodeId, SetTimes, Timestamp,
+};
 use atlas_fs_core::io::block::MemTarget;
 
 fn add(w: &dyn FileSystemWrite, dir: NodeId, name: &str, bytes: &[u8]) -> Result<NodeId> {
@@ -226,7 +228,7 @@ fn timing_of_ten_thousand_creates() {
         return;
     };
     let image = std::path::Path::new(&tmp).join("timing.vhd");
-    for batched in [false, true] {
+    for (batched, dated) in [(false, false), (true, false), (true, true)] {
         std::fs::copy(std::path::Path::new(&bases).join("base-4k.vhd"), &image).expect("copies");
         let whole = Arc::new(FileTarget::open(&image).expect("opens"));
         let mut head = vec![0u8; 4 << 20];
@@ -256,7 +258,14 @@ fn timing_of_ten_thousand_creates() {
         let start = std::time::Instant::now();
         let all = |w: &dyn FileSystemWrite| -> Result<()> {
             for i in 0..10_000 {
-                add(w, d, &format!("f{i}.txt"), b"x")?;
+                let n = add(w, d, &format!("f{i}.txt"), b"x")?;
+                if dated {
+                    let times = SetTimes {
+                        accessed: Some(Timestamp::from_unix(1_000_000_000, 0)),
+                        ..SetTimes::default()
+                    };
+                    w.set_times(n, &times)?;
+                }
             }
             Ok(())
         };
@@ -266,7 +275,10 @@ fn timing_of_ten_thousand_creates() {
             all(&fs).expect("one by one");
         }
         fs.close().expect("closes");
-        println!("batched {batched}: 10,000 creates in {:?}", start.elapsed());
+        println!(
+            "batched {batched}, dated {dated}: 10,000 creates in {:?}",
+            start.elapsed()
+        );
         let new: Vec<_> = crate::check::check(part as Arc<dyn BlockSource>)
             .problems
             .into_iter()
