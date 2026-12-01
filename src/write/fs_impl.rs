@@ -14,8 +14,8 @@ use super::record::Rec;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, ApplySecurity, DirStream, Extent, FileAttributes, FileSystem,
-    FileSystemWrite, Metadata, NewFile, NewTimes, NodeId, NodeKind, ScanEntry, ScanSummary, Stream,
-    VolumeIdentity, VolumeInfo, WriteSupport, XattrInfo,
+    FileSystemWrite, LinkKind, Metadata, NewFile, NewTimes, NodeId, NodeKind, ScanEntry,
+    ScanSummary, SetTimes, Stream, VolumeIdentity, VolumeInfo, WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::BlockSource;
 
@@ -369,6 +369,58 @@ impl FileSystemWrite for Batch<'_> {
 
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
         self.0.check_name(parent, name)
+    }
+
+    // The rest of the interface commits what is staged and goes to the volume,
+    // so an operation the writer gains later behaves the same inside a batch.
+
+    fn write_xattr(
+        &self,
+        node: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        self.flush()?;
+        self.0.write_xattr(node, name, data, len, progress)
+    }
+
+    fn remove_xattr(&self, node: NodeId, name: &str) -> Result<()> {
+        self.flush()?;
+        self.0.remove_xattr(node, name)
+    }
+
+    fn link(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
+        self.flush()?;
+        self.0.link(node, new_parent, name)
+    }
+
+    fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.flush()?;
+        self.0.remove_name(parent, name)
+    }
+
+    fn create_link(
+        &self,
+        parent: NodeId,
+        name: &str,
+        target: &str,
+        kind: LinkKind,
+        times: &NewTimes,
+    ) -> Result<NodeId> {
+        self.flush()?;
+        self.0.create_link(parent, name, target, kind, times)
+    }
+
+    fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {
+        self.flush()?;
+        self.0.set_times(node, times)
+    }
+
+    fn clone_file(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<NodeId> {
+        self.flush()?;
+        self.0.clone_file(node, new_parent, name)
     }
 
     fn close(&self) -> Result<()> {

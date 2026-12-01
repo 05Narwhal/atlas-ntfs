@@ -11,7 +11,7 @@ use super::engine::{BATCH_OPS, NtfsWrite, mount_writable};
 use super::engine_tests::{assert_clean_since, crash_cuts, opts, put, read, writable};
 use super::fixture::Fixture;
 use atlas_fs_core::error::{Error, Result};
-use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes, NodeId};
+use atlas_fs_core::fs::{FileAttributes, FileSystem, FileSystemWrite, NewTimes, NodeId};
 use atlas_fs_core::io::block::MemTarget;
 
 fn add(w: &dyn FileSystemWrite, dir: NodeId, name: &str, bytes: &[u8]) -> Result<NodeId> {
@@ -156,6 +156,37 @@ fn a_batch_longer_than_one_commit_grows_the_mft_and_stays_clean() {
 }
 
 #[test]
+fn a_batch_cannot_move_folders_into_a_circle() {
+    let (fs, t) = writable();
+    let root = fs.root();
+    let x = fs
+        .create_dir(root, "x", &NewTimes::default())
+        .expect("creates");
+    let y = fs
+        .create_dir(root, "y", &NewTimes::default())
+        .expect("creates");
+    fs.batch(&mut |w| {
+        w.rename(y, x, "y")?;
+        assert!(
+            matches!(w.rename(x, y, "x"), Err(Error::Unsupported(_))),
+            "x is now above y"
+        );
+        // A folder goes into a folder made in the same batch, and that folder
+        // cannot then go below it.
+        let z = w.create_dir(root, "z", &NewTimes::default())?;
+        w.rename(x, z, "x")?;
+        assert!(matches!(w.rename(z, y, "z"), Err(Error::Unsupported(_))));
+        Ok(())
+    })
+    .expect("commits");
+    let z = find(&fs, root, "z").expect("z");
+    let x = find(&fs, z, "x").expect("x in z");
+    assert!(find(&fs, x, "y").is_some());
+    fs.close().expect("closes");
+    assert_clean_since(&t, &baseline_of(&plain()));
+}
+
+#[test]
 fn a_cut_during_a_batch_never_leaves_damage() {
     crash_cuts(
         |fs| {
@@ -243,4 +274,30 @@ fn timing_of_ten_thousand_creates() {
             .collect();
         assert!(new.is_empty(), "{new:?}");
     }
+}
+
+#[test]
+fn a_bin_folder_takes_attributes_but_stays_where_it_is() {
+    let (fs, t) = writable();
+    let root = fs.root();
+    let attributes = FileAttributes(0x6);
+    let bin = fs
+        .create_dir(root, "$RECYCLE.BIN", &NewTimes::default())
+        .expect("creates");
+    fs.set_attributes(bin, attributes)
+        .expect("a new bin is hidden and system");
+    assert!(matches!(
+        fs.rename(bin, root, "elsewhere"),
+        Err(Error::ReadOnly { .. })
+    ));
+    assert!(matches!(fs.remove(bin), Err(Error::ReadOnly { .. })));
+    let info = fs
+        .create_dir(root, "System Volume Information", &NewTimes::default())
+        .expect("creates");
+    assert!(matches!(
+        fs.set_attributes(info, attributes),
+        Err(Error::ReadOnly { .. })
+    ));
+    fs.close().expect("closes");
+    assert_clean_since(&t, &baseline_of(&plain()));
 }

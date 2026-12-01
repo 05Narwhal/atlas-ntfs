@@ -131,8 +131,9 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
         return Some("Folders have no data to overwrite");
     }
     // The root's special folders. Items go into `$RECYCLE.BIN` through the
-    // bin path, so only renaming and removing it is refused.
-    let guarded: &[&str] = if what == What::Create {
+    // bin path, which also gives a bin it makes its attributes, so only
+    // renaming and removing it is refused.
+    let guarded: &[&str] = if matches!(what, What::Create) || (what == What::Attributes && dir) {
         &["System Volume Information"]
     } else {
         &["System Volume Information", "$RECYCLE.BIN"]
@@ -839,8 +840,13 @@ impl Vol {
                 if at == ROOT {
                     break;
                 }
-                let l = self.load_file(at)?;
-                let up_ref = links::names_of(&l.rec)?
+                // What a batch has staged comes first: a folder moved or made
+                // in it is not on disk yet.
+                let rec = match self.txn.files.get(&at) {
+                    Some(l) => l.rec.clone(),
+                    None => self.load_file(at)?.rec,
+                };
+                let up_ref = links::names_of(&rec)?
                     .into_iter()
                     .find(|(_, v)| v.namespace != dos::DOS)
                     .map(|(_, v)| v.parent & REF_MASK)
