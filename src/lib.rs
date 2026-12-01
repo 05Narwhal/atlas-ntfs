@@ -350,7 +350,11 @@ impl Ntfs {
         Tree::new(root, n.alloc, dir.0)
     }
 
-    /// A file's node, refusing folders.
+    /// Drops what was read of `$Secure` (the writer added to it).
+    pub(crate) fn forget_secure(&self) {
+        *self.secure.lock().unwrap_or_else(PoisonError::into_inner) = security::Cache::default();
+    }
+
     /// `$Secure`, opened once.
     fn secure(&self) -> Result<Arc<security::Secure>> {
         if let Some(s) = self

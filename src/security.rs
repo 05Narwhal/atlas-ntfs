@@ -30,8 +30,13 @@ pub mod edit;
 mod encode;
 pub mod inherit;
 #[cfg(test)]
+mod measure;
+#[cfg(test)]
 mod s2_tests;
 pub mod store;
+pub(crate) mod write;
+#[cfg(test)]
+mod write_tests;
 
 const DESCRIPTOR: &str = "NTFS security descriptor";
 const ACL: &str = "NTFS access control list";

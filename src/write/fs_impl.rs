@@ -11,11 +11,11 @@ use std::sync::{Arc, TryLockError};
 use super::engine::NtfsWrite;
 use super::ops::{Carry, FIRST_USER, ROOT, What, restriction};
 use super::record::Rec;
-use atlas_fs_core::error::Result;
+use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
-    AllocationMap, Allowed, DirStream, Extent, FileAttributes, FileSystem, FileSystemWrite,
-    Metadata, NewFile, NewTimes, NodeId, ScanEntry, ScanSummary, Stream, VolumeIdentity,
-    VolumeInfo, WriteSupport, XattrInfo,
+    AllocationMap, Allowed, ApplySecurity, DirStream, Extent, FileAttributes, FileSystem,
+    FileSystemWrite, Metadata, NewFile, NewTimes, NodeId, NodeKind, ScanEntry, ScanSummary, Stream,
+    VolumeIdentity, VolumeInfo, WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::BlockSource;
 
@@ -121,6 +121,7 @@ impl FileSystemWrite for NtfsWrite {
             } else {
                 with(What::Overwrite)
             },
+            security: crate::security::write::security_refusal(&rec, n).map_or(Allowed::Yes, no),
             ..WriteSupport::all()
         }
     }
@@ -210,6 +211,20 @@ impl FileSystemWrite for NtfsWrite {
     fn remove(&self, node: NodeId) -> Result<()> {
         let mut v = self.lock();
         v.transact(&self.reader, |v| v.do_remove(node.0))
+    }
+
+    /// One item at a time: replacing the permissions of everything below a
+    /// folder is a walk with progress, which the caller runs.
+    fn set_security(&self, node: NodeId, descriptor: &[u8], apply: ApplySecurity) -> Result<()> {
+        if apply == ApplySecurity::ThisItemAndInheritors
+            && self.read().metadata(node)?.kind == NodeKind::Directory
+        {
+            return Err(Error::unsupported(
+                "the items below are changed one at a time",
+            ));
+        }
+        let mut v = self.lock();
+        v.transact(&self.reader, |v| v.do_set_security(node.0, descriptor))
     }
 
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {

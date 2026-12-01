@@ -27,6 +27,8 @@ use crate::attr;
 use crate::le::other;
 use crate::record::{IN_USE, IS_DIR, REF_MASK};
 use crate::runs::Run;
+use crate::security::SECURE_RECORD;
+use crate::security::write::P_SECURE_BLOCKS;
 use crate::upcase::Upcase;
 use atlas_fs_core::error::{Error, Location, Result};
 use atlas_fs_core::fs::{NewTimes, Timestamp};
@@ -55,6 +57,13 @@ const P_NEW: u8 = 5;
 pub(crate) const P_MODIFIED: u8 = 20;
 const P_REMOVES: u8 = 30;
 const P_FREED: u8 = 40;
+/// Bytes each of `$Secure`'s two index roots may take. Record 9 holds two
+/// roots beside attributes that grow and may move to extension records, so
+/// the room left in the merged record says nothing: each root gets a fixed
+/// share of the base record (two separators and the end entry in 1 KiB).
+pub(crate) fn secure_root_limit(rs: usize) -> usize {
+    if rs >= 4096 { 1024 } else { 0xB0 }
+}
 
 /// What an operation does to an item, for the restrictions of design §3.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,14 +258,6 @@ pub(crate) fn set_si_attributes(rec: &mut Rec, f: impl Fn(u32) -> u32) {
         {
             put(data, 0x20, &f(old).to_le_bytes());
         }
-    }
-}
-
-/// The security id the record's `$STANDARD_INFORMATION` has (0 for none).
-fn security_id(rec: &Rec) -> Option<u32> {
-    match rec.find(attr::STANDARD_INFORMATION, &[]).map(|a| &a.value) {
-        Some(Value::Resident { data, .. }) if data.len() >= 0x38 => le32(data, 0x34),
-        _ => None,
     }
 }
 
@@ -577,7 +578,7 @@ impl Vol {
     ) -> Result<u64> {
         let long = names::validate(name)?;
         let pref = self.parent_ref(parent)?;
-        let sec = self.security_for(parent)?;
+        let sec = self.security_for(parent, is_dir)?;
         let plan = self.plan_names(parent, &long)?;
         let (n, seq) = self.alloc_record()?;
         let now = self.now();
@@ -1141,123 +1142,141 @@ impl Vol {
     /// its blocks and bitmap (design §5.4).
     pub(crate) fn finish_indexes(&mut self) -> Result<()> {
         let dirs: Vec<u64> = self.txn.dirs.keys().copied().collect();
-        let cs = self.cs;
         for n in dirs {
-            let Some(mut d) = self.txn.dirs.remove(&n) else {
+            let Some(d) = self.txn.dirs.remove(&n) else {
                 continue;
             };
-            let bs = d.block;
-            let iname = d.name.clone();
-            let i30: Vec<u16> = iname.encode_utf16().collect();
-            if !d.adds && !d.removes {
-                continue;
-            }
-            let limit = {
-                let l = self.txn.files.get(&n).ok_or_else(|| not_found(n))?;
-                root_limit_of(&l.rec, self.rs)?
-            };
-            d.w.fit_root(limit)?;
-            let ch = d.w.finish()?;
-            let prio = if d.adds { P_MODIFIED } else { P_REMOVES };
-            let block_prio = if d.adds { 10 } else { P_REMOVES };
-            let loaded = self.txn.files.get_mut(&n).ok_or_else(|| not_found(n))?;
-            let rec = &mut loaded.rec;
-            if loaded.prio == P_MODIFIED {
-                loaded.prio = prio;
-            }
-            // A compressed folder says so on its index root: keep the flags
-            // the attributes already have.
-            let keep = |rec: &Rec, ty: u32| rec.find(ty, &i30).map_or(0, |a| a.flags);
-            if let Some(root) = ch.root {
-                let flags = keep(rec, attr::INDEX_ROOT);
+            self.finish_index(n, d)?;
+        }
+        for d in std::mem::take(&mut self.txn.secure_indexes) {
+            self.finish_index(SECURE_RECORD, d)?;
+        }
+        Ok(())
+    }
+
+    /// Stages one changed index: its root into record `n`, its blocks and
+    /// bitmap.
+    fn finish_index(&mut self, n: u64, mut d: DirIndex) -> Result<()> {
+        let cs = self.cs;
+        let bs = d.block;
+        let iname = d.name.clone();
+        let i30: Vec<u16> = iname.encode_utf16().collect();
+        if !d.adds && !d.removes {
+            return Ok(());
+        }
+        let secure = n == SECURE_RECORD;
+        let limit = if secure {
+            secure_root_limit(self.rs)
+        } else {
+            let l = self.txn.files.get(&n).ok_or_else(|| not_found(n))?;
+            root_limit_of(&l.rec, self.rs)?
+        };
+        d.w.fit_root(limit)?;
+        let ch = d.w.finish()?;
+        let prio = if d.adds { P_MODIFIED } else { P_REMOVES };
+        let block_prio = match (secure, d.adds) {
+            (true, _) => P_SECURE_BLOCKS,
+            (false, true) => 10,
+            (false, false) => P_REMOVES,
+        };
+        let loaded = self.txn.files.get_mut(&n).ok_or_else(|| not_found(n))?;
+        let rec = &mut loaded.rec;
+        if loaded.prio == P_MODIFIED {
+            loaded.prio = prio;
+        }
+        // A compressed folder says so on its index root: keep the flags
+        // the attributes already have.
+        let keep = |rec: &Rec, ty: u32| rec.find(ty, &i30).map_or(0, |a| a.flags);
+        if let Some(root) = ch.root {
+            let flags = keep(rec, attr::INDEX_ROOT);
+            set_attr(
+                rec,
+                attr::INDEX_ROOT,
+                &iname,
+                flags,
+                Value::Resident {
+                    data: root,
+                    indexed: 0,
+                },
+            )?;
+        }
+        // `$INDEX_ALLOCATION`: grown to cover every block.
+        let need_bytes = ch.blocks_total.saturating_mul(bs);
+        let cur = merged(rec, attr::INDEX_ALLOCATION, &i30);
+        let cur_real = cur.as_ref().map_or(0, |m| m.real);
+        let mut runs = cur.map(|m| m.runs).unwrap_or_default();
+        let have = clusters_of(&runs);
+        let need = need_bytes.div_ceil(cs);
+        let had_attr = rec.find(attr::INDEX_ALLOCATION, &i30).is_some();
+        if need > have {
+            let new = self.clusters.alloc(need.saturating_sub(have))?;
+            append_runs(&mut runs, have, &new);
+        }
+        if need > have || need_bytes > cur_real || (ch.blocks_total > 0 && !had_attr) {
+            let attr_runs = runs.clone();
+            let flags = keep(rec, attr::INDEX_ALLOCATION);
+            set_attr(
+                rec,
+                attr::INDEX_ALLOCATION,
+                &iname,
+                flags,
+                Value::NonResident(NonRes::new(
+                    attr_runs,
+                    clusters_of(&runs).saturating_mul(cs),
+                    need_bytes,
+                    need_bytes,
+                )),
+            )?;
+        }
+        let runs = Arc::new(runs);
+        if let Some(bm) = ch.bitmap {
+            let existing = merged(rec, attr::BITMAP, &i30);
+            if existing.is_none()
+                && bm.len() <= self.opts.resident_bitmap_max.unwrap_or(RESIDENT_BITMAP)
+            {
+                set_resident(rec, attr::BITMAP, &iname, bm)?;
+            } else {
+                let mut bruns = existing.map(|m| m.runs).unwrap_or_default();
+                let have = clusters_of(&bruns);
+                let need = (bm.len() as u64).div_ceil(cs);
+                if need > have {
+                    let new = self.clusters.alloc(need.saturating_sub(have))?;
+                    append_runs(&mut bruns, have, &new);
+                }
+                let len = bm.len() as u64;
                 set_attr(
                     rec,
-                    attr::INDEX_ROOT,
+                    attr::BITMAP,
                     &iname,
-                    flags,
-                    Value::Resident {
-                        data: root,
-                        indexed: 0,
-                    },
-                )?;
-            }
-            // `$INDEX_ALLOCATION`: grown to cover every block.
-            let need_bytes = ch.blocks_total.saturating_mul(bs);
-            let cur = merged(rec, attr::INDEX_ALLOCATION, &i30);
-            let cur_real = cur.as_ref().map_or(0, |m| m.real);
-            let mut runs = cur.map(|m| m.runs).unwrap_or_default();
-            let have = clusters_of(&runs);
-            let need = need_bytes.div_ceil(cs);
-            let had_attr = rec.find(attr::INDEX_ALLOCATION, &i30).is_some();
-            if need > have {
-                let new = self.clusters.alloc(need.saturating_sub(have))?;
-                append_runs(&mut runs, have, &new);
-            }
-            if need > have || need_bytes > cur_real || (ch.blocks_total > 0 && !had_attr) {
-                let attr_runs = runs.clone();
-                let flags = keep(rec, attr::INDEX_ALLOCATION);
-                set_attr(
-                    rec,
-                    attr::INDEX_ALLOCATION,
-                    &iname,
-                    flags,
+                    0,
                     Value::NonResident(NonRes::new(
-                        attr_runs,
-                        clusters_of(&runs).saturating_mul(cs),
-                        need_bytes,
-                        need_bytes,
+                        bruns.clone(),
+                        clusters_of(&bruns).saturating_mul(cs),
+                        len,
+                        len,
                     )),
                 )?;
-            }
-            let runs = Arc::new(runs);
-            if let Some(bm) = ch.bitmap {
-                let existing = merged(rec, attr::BITMAP, &i30);
-                if existing.is_none()
-                    && bm.len() <= self.opts.resident_bitmap_max.unwrap_or(RESIDENT_BITMAP)
-                {
-                    set_resident(rec, attr::BITMAP, &iname, bm)?;
-                } else {
-                    let mut bruns = existing.map(|m| m.runs).unwrap_or_default();
-                    let have = clusters_of(&bruns);
-                    let need = (bm.len() as u64).div_ceil(cs);
-                    if need > have {
-                        let new = self.clusters.alloc(need.saturating_sub(have))?;
-                        append_runs(&mut bruns, have, &new);
-                    }
-                    let len = bm.len() as u64;
-                    set_attr(
-                        rec,
-                        attr::BITMAP,
-                        &iname,
-                        0,
-                        Value::NonResident(NonRes::new(
-                            bruns.clone(),
-                            clusters_of(&bruns).saturating_mul(cs),
-                            len,
-                            len,
-                        )),
-                    )?;
-                    // New bits set and freed bits still set go first; the
-                    // final bitmap goes after the record.
-                    let mut union = bm.clone();
-                    if d.old_bitmap.len() > union.len() {
-                        union.resize(d.old_bitmap.len(), 0);
-                    }
-                    for (u, o) in union.iter_mut().zip(&d.old_bitmap) {
-                        *u |= *o;
-                    }
-                    let bruns = Arc::new(bruns);
-                    self.txn
-                        .steps
-                        .push((8, Step::Runs(bruns.clone(), 0, union)));
-                    self.txn.steps.push((35, Step::Runs(bruns, 0, bm)));
+                // New bits set and freed bits still set go first; the
+                // final bitmap goes after the record.
+                let mut union = bm.clone();
+                if d.old_bitmap.len() > union.len() {
+                    union.resize(d.old_bitmap.len(), 0);
                 }
-            }
-            for b in ch.blocks {
+                for (u, o) in union.iter_mut().zip(&d.old_bitmap) {
+                    *u |= *o;
+                }
+                let bruns = Arc::new(bruns);
+                let union_prio = if secure { 1 } else { 8 };
                 self.txn
                     .steps
-                    .push((block_prio, Step::Runs(runs.clone(), b.offset, b.bytes)));
+                    .push((union_prio, Step::Runs(bruns.clone(), 0, union)));
+                self.txn.steps.push((35, Step::Runs(bruns, 0, bm)));
             }
+        }
+        for b in ch.blocks {
+            self.txn
+                .steps
+                .push((block_prio, Step::Runs(runs.clone(), b.offset, b.bytes)));
         }
         Ok(())
     }
@@ -1409,7 +1428,21 @@ pub(crate) fn open_named_index(
     up: Arc<Upcase>,
     name: &str,
 ) -> Result<(IndexWriter<RunsStore>, Vec<u8>)> {
-    let (cs, rs, block) = sizes;
+    let limit = root_limit_of(rec, sizes.1)?;
+    open_index_within(rec, n, source, sizes, up, name, limit)
+}
+
+/// As [`open_named_index`] with the bytes the root may take given.
+pub(crate) fn open_index_within(
+    rec: &Rec,
+    n: u64,
+    source: Arc<dyn BlockSource>,
+    sizes: (u64, usize, u64),
+    up: Arc<Upcase>,
+    name: &str,
+    limit: usize,
+) -> Result<(IndexWriter<RunsStore>, Vec<u8>)> {
+    let (cs, _, block) = sizes;
     let i30: Vec<u16> = name.encode_utf16().collect();
     let root = match rec.find(attr::INDEX_ROOT, &i30).map(|a| &a.value) {
         Some(Value::Resident { data, .. }) => data.clone(),
@@ -1454,23 +1487,8 @@ pub(crate) fn open_named_index(
         blocks_total,
         unit,
         up,
-        root_limit_of(rec, rs)?,
+        limit,
         n,
     )?;
     Ok((w, old_bitmap))
-}
-
-impl Vol {
-    /// The security id a new child of `parent` gets (the hook lane S2 replaces
-    /// with real inheritance, design §7.3): the parent's own id. A parent in the
-    /// 48-byte form has none, and its children are made in that form too; id
-    /// 0 in the 72-byte form cannot be copied, and writing `$Secure` is S2's.
-    pub(crate) fn security_for(&mut self, parent: u64) -> Result<Option<u32>> {
-        match security_id(&self.file(parent)?.rec) {
-            Some(0) => Err(Error::unsupported(
-                "this folder has no security descriptor to inherit",
-            )),
-            other => Ok(other),
-        }
-    }
 }

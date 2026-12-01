@@ -54,6 +54,7 @@ pub(crate) mod reason {
     pub const DATA_TRUNCATION: u32 = 0x4;
     pub const FILE_CREATE: u32 = 0x100;
     pub const FILE_DELETE: u32 = 0x200;
+    pub const SECURITY_CHANGE: u32 = 0x800;
     pub const RENAME_OLD_NAME: u32 = 0x1000;
     pub const RENAME_NEW_NAME: u32 = 0x2000;
     pub const BASIC_INFO_CHANGE: u32 = 0x8000;

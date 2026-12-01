@@ -58,6 +58,15 @@ pub(crate) struct Fixture {
     /// The real size `$UpCase`'s `$DATA` declares (131,072 for a good one).
     pub upcase_size: u64,
     pub secure: bool,
+    /// `$Secure` with empty `$SII` and `$SDH` and an empty `$SDS`, so the
+    /// writer can add descriptors.
+    pub secure_indexes: bool,
+    /// The root in the 48-byte form with this `$SECURITY_DESCRIPTOR`, as
+    /// Windows' `format` leaves it.
+    pub root_own: Option<Vec<u8>>,
+    /// Logical clusters of the volume, a multiple of 8 and at least
+    /// [`CLUSTERS`] (`$Secure:$SDS` alone takes 257 of them).
+    pub clusters: usize,
     pub extend_reparse: bool,
     /// Clusters whose `$Bitmap` bit is cleared.
     pub clear_clusters: Vec<usize>,
@@ -101,6 +110,9 @@ impl Default for Fixture {
             upcase_table: true,
             upcase_size: 131_072,
             secure: true,
+            secure_indexes: false,
+            root_own: None,
+            clusters: CLUSTERS,
             extend_reparse: true,
             clear_clusters: Vec::new(),
             clear_records: Vec::new(),
@@ -152,7 +164,7 @@ impl Fixture {
         put(
             &mut s,
             0x28,
-            &u64::try_from(CLUSTERS * 2).unwrap().to_le_bytes(),
+            &u64::try_from(self.clusters * 2).unwrap().to_le_bytes(),
         );
         put(&mut s, 0x30, &4u64.to_le_bytes());
         put(&mut s, 0x38, &32u64.to_le_bytes());
@@ -166,17 +178,17 @@ impl Fixture {
 
     /// The image.
     pub(crate) fn build(&self) -> Vec<u8> {
-        let mut img = vec![0u8; CLUSTERS * CLUSTER + 512];
+        let mut img = vec![0u8; self.clusters * CLUSTER + 512];
         let boot = self.boot_sector();
         put(&mut img, 0, &boot);
         if !self.no_backup && !self.backup_blank {
-            put(&mut img, CLUSTERS * CLUSTER, &boot);
+            put(&mut img, self.clusters * CLUSTER, &boot);
         }
         if self.no_backup {
-            img.truncate(CLUSTERS * CLUSTER);
+            img.truncate(self.clusters * CLUSTER);
         }
         if let Some(fill) = self.backup_fill {
-            img[CLUSTERS * CLUSTER..].fill(fill);
+            img[self.clusters * CLUSTER..].fill(fill);
         }
 
         put(&mut img, LOG_AT, &self.log);
@@ -277,16 +289,20 @@ impl Fixture {
             ));
         }
         root.push(entry(0, None, None));
-        records[5] = Some(record(
-            5,
-            3,
-            0,
+        let mut root_attrs = match &self.root_own {
+            Some(own) => vec![std_info(0x6), resident(0x50, "", own, 4)],
+            // With indexes the root starts with no id: `$Secure` holds none.
+            None => vec![root_std_info(if self.secure_indexes { 0 } else { 0x101 })],
+        };
+        root_attrs.push(resident(0x90, "$I30", &root_value(&root), 3));
+        records[5] = Some(record(5, 3, 0, &root_attrs));
+        records[6] = plain(
+            6,
             &[
-                root_std_info(),
-                resident(0x90, "$I30", &root_value(&root), 3),
+                std_info(0x6),
+                data(1, 36, u64::try_from(self.clusters / 8).unwrap(), 2),
             ],
-        ));
-        records[6] = plain(6, &[std_info(0x6), data(1, 36, 64, 2)]);
+        );
         records[7] = plain(7, &[std_info(0x6), data(1, 0, 1024, 2)]);
         records[8] = plain(8, &[std_info(0x6)]);
         if self.secure {
@@ -301,6 +317,23 @@ impl Fixture {
                         &mapping_pairs(&[(1, Some(184))]),
                         2,
                     ),
+                ],
+            );
+        }
+        if self.secure_indexes {
+            records[9] = plain(
+                9,
+                &[
+                    std_info(0x6),
+                    nonresident(
+                        0x80,
+                        "$SDS",
+                        run_header(1, 0),
+                        &mapping_pairs(&[(1, Some(184))]),
+                        2,
+                    ),
+                    resident(0x90, "$SDH", &empty_view_root(0x12), 3),
+                    resident(0x90, "$SII", &empty_view_root(0x10), 4),
                 ],
             );
         }
@@ -440,11 +473,27 @@ impl Fixture {
     }
 }
 
+/// An `$INDEX_ROOT` value of a view index with no entries.
+fn empty_view_root(collation: u32) -> Vec<u8> {
+    let mut root = vec![0u8; 0x20];
+    put(&mut root, 4, &collation.to_le_bytes());
+    put(&mut root, 8, &4096u32.to_le_bytes());
+    root[12] = 4;
+    put(&mut root, 0x10, &0x10u32.to_le_bytes());
+    put(&mut root, 0x14, &0x20u32.to_le_bytes());
+    put(&mut root, 0x18, &0x20u32.to_le_bytes());
+    let mut end = [0u8; 16];
+    end[8..10].copy_from_slice(&16u16.to_le_bytes());
+    end[12..14].copy_from_slice(&2u16.to_le_bytes());
+    root.extend_from_slice(&end);
+    root
+}
+
 /// The root's `$STANDARD_INFORMATION` in the 72-byte form with a security id
 /// (every folder of a real volume has one).
-fn root_std_info() -> Vec<u8> {
+fn root_std_info(id: u32) -> Vec<u8> {
     let mut v = vec![0u8; 0x48];
     put(&mut v, 0x20, &6u32.to_le_bytes());
-    put(&mut v, 0x34, &0x101u32.to_le_bytes());
+    put(&mut v, 0x34, &id.to_le_bytes());
     resident(0x10, "", &v, 0)
 }

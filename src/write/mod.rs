@@ -34,7 +34,7 @@ pub use engine::{NtfsWrite, WriteOptions, mount_writable};
 #[cfg(test)]
 mod data_tests;
 #[cfg(test)]
-mod engine_tests;
+pub(crate) mod engine_tests;
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]

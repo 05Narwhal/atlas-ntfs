@@ -108,6 +108,11 @@ pub(crate) struct Txn {
     pub free_records: Vec<u64>,
     /// Journal events of this transaction (design §6.7).
     pub usn: Vec<super::usn::Event>,
+    /// `$Secure`'s `$SII` and `$SDH` when a descriptor is added: record 9
+    /// holds two indexes, so they are not in `dirs`.
+    pub secure_indexes: Vec<DirIndex>,
+    /// This transaction changed what the mount knows about `$Secure`.
+    pub secure_touched: bool,
 }
 
 /// The write state of a volume.
@@ -144,6 +149,8 @@ pub(crate) struct Vol {
     pub quota_pending: bool,
     /// The running transaction sets it.
     pub quota_staged: bool,
+    /// `$Secure` as read on first use.
+    pub secure: Option<crate::security::write::SecureState>,
 }
 
 fn runs_of(body: &RawBody) -> Option<(Vec<Run>, u64)> {
@@ -230,6 +237,7 @@ impl Vol {
             quota: None,
             quota_pending: false,
             quota_staged: false,
+            secure: None,
         })
     }
 
@@ -391,6 +399,7 @@ impl Vol {
             return Err(e);
         }
         let mut guard = reader.write().unwrap_or_else(PoisonError::into_inner);
+        let secured = self.txn.secure_touched;
         match self.commit() {
             Ok(()) => {
                 if self.quota_staged {
@@ -398,6 +407,9 @@ impl Vol {
                     self.quota_staged = false;
                 }
                 self.refresh(&mut guard)?;
+                if secured {
+                    guard.forget_secure();
+                }
                 Ok(value)
             }
             Err(e) => {
@@ -416,6 +428,9 @@ impl Vol {
         let _ = self.clusters.rollback(mc);
         let _ = self.records.rollback(mr);
         self.quota_staged = false;
+        if self.txn.secure_touched {
+            self.secure = None;
+        }
         self.txn = Txn::default();
     }
 
@@ -441,7 +456,14 @@ impl Vol {
         let mut steps = std::mem::take(&mut self.txn.steps);
         steps.sort_by_key(|(p, _)| *p);
         let mut mirror: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-        for (_, step) in &steps {
+        let mut secure_pending = self.txn.secure_touched;
+        for (prio, step) in &steps {
+            // A new descriptor's indexes are on disk before anything carries
+            // its id.
+            if secure_pending && *prio > crate::security::write::P_SECURE_RECORD {
+                self.flush()?;
+                secure_pending = false;
+            }
             match step {
                 Step::Runs(runs, at, bytes) => {
                     stream::write(&*self.target, runs, self.cs, *at, bytes)?;

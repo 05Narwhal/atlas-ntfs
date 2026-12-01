@@ -15,10 +15,11 @@ use std::sync::Arc;
 use crate::attr;
 use crate::mount;
 use crate::record::{IN_USE, IS_DIR, REF_MASK};
+use crate::security::SECURE_RECORD;
 use crate::write::dos;
 use crate::write::logfile::{self, LogState};
 use crate::write::names::NameValue;
-use crate::write::ops::open_index;
+use crate::write::ops::{open_index, open_index_within, secure_root_limit};
 use crate::write::record::{self, Rec, Value};
 use crate::write::stream;
 use atlas_fs_core::error::Result;
@@ -143,6 +144,104 @@ fn load(
         }
     }
     record::flatten(base, exts)
+}
+
+/// `$Secure` (design §10.1): both `$SDS` copies, `$SII` and `$SDH` against
+/// each other, and every security id in use. A volume whose `$Secure` has no
+/// `$SII` (the writer takes no descriptor there) is not checked.
+fn check_secure(
+    fs: &crate::Ntfs,
+    source: &Arc<dyn BlockSource>,
+    files: &BTreeMap<u64, File>,
+    r: &mut CheckReport,
+) -> Result<()> {
+    let Some(record) = files.get(&SECURE_RECORD) else {
+        return Ok(());
+    };
+    let has_sii =
+        record.rec.attrs.iter().any(|a| {
+            a.ty == attr::INDEX_ROOT && a.name == "$SII".encode_utf16().collect::<Vec<_>>()
+        });
+    if !has_sii {
+        return Ok(());
+    }
+    let sizes = (
+        u64::from(fs.geo.cluster_size),
+        fs.geo.record_size as usize,
+        u64::from(fs.geo.index_block_size),
+    );
+    let mut maps: Vec<BTreeMap<u32, Vec<u8>>> = Vec::new();
+    for name in ["$SII", "$SDH"] {
+        let (mut w, _) = open_index_within(
+            &record.rec,
+            SECURE_RECORD,
+            source.clone(),
+            sizes,
+            fs.upcase.clone(),
+            name,
+            secure_root_limit(sizes.1),
+        )?;
+        for t in w.check()? {
+            r.add(Kind::Corrupt, format!("$Secure:{name}: {t}"));
+        }
+        let mut map = BTreeMap::new();
+        for e in w.entries(usize::MAX)? {
+            let at = if name == "$SII" { 0 } else { 4 };
+            let id = crate::le::u32_at(&e.key, at)?;
+            map.insert(id, e.data);
+        }
+        maps.push(map);
+    }
+    let (Some(sii), Some(sdh)) = (maps.first(), maps.get(1)) else {
+        return Ok(());
+    };
+    for (id, data) in sii {
+        if sdh.get(id) != Some(data) {
+            r.add(
+                Kind::Orphan,
+                format!("security id {id} differs between $SII and $SDH"),
+            );
+        }
+    }
+    for id in sdh.keys() {
+        if !sii.contains_key(id) {
+            r.add(
+                Kind::Orphan,
+                format!("security id {id} is in $SDH and not in $SII"),
+            );
+        }
+    }
+    let secure = crate::security::Secure::new(fs.ctx().load(SECURE_RECORD)?)?;
+    for id in sii.keys() {
+        match secure.check(*id)? {
+            Some(c) if c.primary_valid && c.mirror_valid && c.identical => {}
+            Some(c) if c.primary_valid || c.mirror_valid => r.add(
+                Kind::Orphan,
+                format!("the two $SDS copies of security id {id} differ"),
+            ),
+            _ => r.add(
+                Kind::Corrupt,
+                format!("security id {id} has no whole descriptor in $SDS"),
+            ),
+        }
+    }
+    for (n, f) in files {
+        let value = f
+            .rec
+            .find(attr::STANDARD_INFORMATION, &[])
+            .map(|a| &a.value);
+        if let Some(Value::Resident { data, .. }) = value
+            && let Ok(id) = crate::le::u32_at(data, 0x34)
+            && id != 0
+            && !sii.contains_key(&id)
+        {
+            r.add(
+                Kind::Corrupt,
+                format!("record {n} has security id {id}, which $Secure does not hold"),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn check_inner(
@@ -295,6 +394,7 @@ fn check_inner(
             );
         }
     }
+    check_secure(&fs, &source, &files, r)?;
     // Link counts and folder indexes.
     let mut named: HashMap<(u64, u64), Vec<NameValue>> = HashMap::new();
     for (n, f) in &files {
