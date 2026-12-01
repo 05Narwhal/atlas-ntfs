@@ -32,6 +32,8 @@ pub mod inherit;
 #[cfg(test)]
 mod measure;
 #[cfg(test)]
+mod queue_tests;
+#[cfg(test)]
 mod s2_tests;
 pub mod store;
 pub(crate) mod write;
