@@ -80,8 +80,8 @@ pub(super) fn cuts(
     let (fs, cut, mem) = fresh(i64::MAX / 2);
     assert!(op(&fs), "the uncut run succeeds");
     let total = cut.writes.load(Ordering::SeqCst);
-    // A record and a folder's root at least.
-    assert!(total > 1, "an operation writes several times: {total}");
+    // A change that stays in one record is one write.
+    assert!(total >= 1, "the operation writes: {total}");
     verify(
         &crate::mount(Arc::new(MemTarget::new(mem.snapshot()))).expect("mounts"),
         usize::try_from(total).unwrap(),
@@ -430,6 +430,313 @@ fn links_work_in_a_batch() {
     .unwrap();
     assert_eq!(content(&fs, find(&fs, "g").unwrap()), b"data");
     assert_eq!(find(&fs, "d/f"), None);
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+}
+
+// ---- named streams ----
+
+pub(super) fn go(_: u64) -> ControlFlow<()> {
+    ControlFlow::Continue(())
+}
+
+pub(super) fn write_stream(
+    fs: &dyn FileSystemWrite,
+    n: NodeId,
+    name: &str,
+    bytes: &[u8],
+) -> atlas_fs_core::error::Result<()> {
+    fs.write_xattr(n, name, &mut &bytes[..], bytes.len() as u64, &mut go)
+}
+
+fn stream(fs: &dyn FileSystem, n: NodeId, name: &str) -> Option<Vec<u8>> {
+    fs.read_xattr(n, name, 1 << 24).expect("read_xattr")
+}
+
+fn stream_names(fs: &dyn FileSystem, n: NodeId) -> Vec<String> {
+    let mut v: Vec<String> = fs.xattrs(n).unwrap().into_iter().map(|x| x.name).collect();
+    v.sort();
+    v
+}
+
+pub(super) fn bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i % 251) as u8 ^ seed.wrapping_mul(37))
+        .collect()
+}
+
+#[test]
+fn streams_are_written_replaced_and_removed() {
+    let f = big();
+    let (fs, t) = mounted(&f);
+    let root = fs.root();
+    let file = put(&fs, root, "f", &payload());
+    let d = dir(&fs, root, "d");
+    write_stream(
+        &fs,
+        file,
+        "Zone.Identifier",
+        b"[ZoneTransfer]\r\nZoneId=3\r\n",
+    )
+    .unwrap();
+    write_stream(&fs, file, "big", &bytes(100_000, 1)).unwrap();
+    write_stream(&fs, file, "empty", b"").unwrap();
+    write_stream(&fs, d, "on-a-folder", &bytes(3000, 2)).unwrap();
+    assert_eq!(stream_names(&fs, file), ["Zone.Identifier", "big", "empty"]);
+    assert_eq!(stream(&fs, file, "big").unwrap(), bytes(100_000, 1));
+    assert_eq!(stream(&fs, d, "on-a-folder").unwrap(), bytes(3000, 2));
+    // A replacement in any case keeps the stored name; resident and not.
+    write_stream(&fs, file, "BIG", b"now small").unwrap();
+    write_stream(&fs, file, "zone.identifier", &bytes(40_000, 3)).unwrap();
+    assert_eq!(stream_names(&fs, file), ["Zone.Identifier", "big", "empty"]);
+    assert_eq!(stream(&fs, file, "big").unwrap(), b"now small");
+    assert_eq!(
+        stream(&fs, file, "Zone.Identifier").unwrap(),
+        bytes(40_000, 3)
+    );
+    // The file's own data is as it was.
+    assert_eq!(content(&fs, file), payload());
+    fs.remove_xattr(file, "ZONE.identifier").unwrap();
+    assert!(matches!(
+        fs.remove_xattr(file, "Zone.Identifier"),
+        Err(Error::NoSuchStream { .. })
+    ));
+    assert_eq!(stream_names(&fs, file), ["big", "empty"]);
+    // The folder with a stream still takes items, and the stream stays.
+    for i in 0..40 {
+        put(&fs, d, &format!("a-file-with-a-long-name-{i:03}"), b"x");
+    }
+    assert_eq!(stream(&fs, d, "on-a-folder").unwrap(), bytes(3000, 2));
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+    // Removing the file frees the streams too.
+    fs.remove(file).unwrap();
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+}
+
+#[test]
+fn many_streams_go_through_an_attribute_list_up_to_the_limit() {
+    let f = big();
+    let (fs, t) = mounted(&f);
+    let root = fs.root();
+    let file = put(&fs, root, "f", &payload());
+    let d = dir(&fs, root, "d");
+    for i in 0..128 {
+        let value = bytes(if i % 5 == 0 { 2000 } else { i }, i as u8);
+        write_stream(&fs, file, &format!("s{i:03}"), &value).unwrap();
+    }
+    assert!(extension_count(&fs, file) > 3);
+    let e = write_stream(&fs, file, "one-more", b"x").unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::NoSpace {
+                what: "too many streams",
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    write_stream(&fs, file, "s000", b"replaced at the limit").unwrap();
+    // A folder whose record overflows still takes and loses items.
+    for i in 0..30 {
+        write_stream(&fs, d, &format!("folder-stream-{i}"), &bytes(100, 9)).unwrap();
+    }
+    for i in 0..30 {
+        put(&fs, d, &format!("a-file-with-a-long-name-{i:03}"), b"x");
+    }
+    fs.remove(find(&fs, "d/a-file-with-a-long-name-007").unwrap())
+        .unwrap();
+    assert_eq!(stream(&fs, file, "s125").unwrap(), bytes(2000, 125));
+    assert_eq!(stream(&fs, file, "s000").unwrap(), b"replaced at the limit");
+    assert_eq!(content(&fs, file), payload());
+    for i in 1..128 {
+        fs.remove_xattr(file, &format!("s{i:03}")).unwrap();
+    }
+    assert_eq!(extension_count(&fs, file), 0, "back in one record");
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+}
+
+#[test]
+fn streams_are_refused_without_a_trace() {
+    let f = fixture();
+    let (fs, t) = mounted(&f);
+    let root = fs.root();
+    let file = put(&fs, root, "f", b"data");
+    write_stream(&fs, file, "kept", &bytes(5000, 1)).unwrap();
+    fs.close().unwrap();
+    let before = t.snapshot();
+    for bad in ["", "a:b", "a\\b", "x\0", &"n".repeat(256)] {
+        assert!(
+            matches!(
+                write_stream(&fs, file, bad, b"v"),
+                Err(Error::InvalidName { .. })
+            ),
+            "{bad:?}"
+        );
+    }
+    assert!(fs.remove_xattr(file, "").is_err(), "the unnamed stream");
+    assert!(fs.remove_xattr(file, "none").is_err());
+    for system in [0u64, 5, 6, 11] {
+        assert!(
+            write_stream(&fs, NodeId(system), "s", b"v").is_err(),
+            "{system}"
+        );
+    }
+    assert!(write_stream(&fs, NodeId(9999), "s", b"v").is_err());
+    assert_eq!(t.snapshot(), before);
+    // A full volume, a short reader and a cancel leave the old stream.
+    let huge = bytes(600_000, 2);
+    assert!(matches!(
+        write_stream(&fs, file, "kept", &huge),
+        Err(Error::NoSpace { .. })
+    ));
+    assert!(
+        fs.write_xattr(file, "kept", &mut &b"short"[..], 4000, &mut go)
+            .is_err()
+    );
+    assert!(matches!(
+        fs.write_xattr(file, "kept", &mut &huge[..], 4000, &mut |_| {
+            ControlFlow::Break(())
+        }),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(stream(&fs, file, "kept").unwrap(), bytes(5000, 1));
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+}
+
+/// Every byte of the record of `path` set to a few other values in turn: `op`
+/// answers with an error or does its work, and never panics.
+pub(super) fn hostile_record(
+    setup: impl Fn(&NtfsWrite),
+    path: &str,
+    op: impl Fn(&NtfsWrite, NodeId),
+) {
+    let f = fixture();
+    let (fs, t) = mounted(&f);
+    setup(&fs);
+    let n = find(&fs, path).expect("the item");
+    fs.close().unwrap();
+    let image = t.snapshot();
+    let at = {
+        let raw = fs.lock().read_raw(n.0).unwrap();
+        image
+            .windows(raw.len())
+            .position(|w| w == raw)
+            .expect("the record is in the image")
+    };
+    for offset in 0..1024 {
+        for value in [0x00u8, 0x01, 0x7F, 0xFF] {
+            let mut damaged = image.clone();
+            if damaged[at + offset] == value {
+                continue;
+            }
+            damaged[at + offset] = value;
+            if let Ok(w) = mount_writable(Arc::new(MemTarget::new(damaged)), opts()) {
+                op(&w, n);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_damaged_record_never_panics_a_stream_write() {
+    hostile_record(
+        |fs| {
+            let file = put(fs, fs.root(), "f", b"data");
+            write_stream(fs, file, "small", b"abc").unwrap();
+            write_stream(fs, file, "large", &bytes(5000, 1)).unwrap();
+        },
+        "f",
+        |fs, n| {
+            let _ = write_stream(fs, n, "large", &bytes(3000, 2));
+            let _ = fs.remove_xattr(n, "small");
+        },
+    );
+}
+
+#[test]
+fn a_cut_during_write_xattr_never_leaves_damage() {
+    // New and replaced, resident and not, and into an attribute list.
+    for (had, old, new) in [
+        (0usize, 0usize, 100usize),
+        (0, 0, 20_000),
+        (0, 100, 20_000),
+        (0, 20_000, 30_000),
+        (0, 20_000, 100),
+        (6, 500, 600),
+        (30, 20_000, 700),
+    ] {
+        let value = bytes(new, 4);
+        let before = (old > 0).then(|| bytes(old, 3));
+        let after = value.clone();
+        cuts(
+            &big(),
+            |fs| {
+                let file = put(fs, fs.root(), "f", &payload());
+                for i in 0..had {
+                    write_stream(fs, file, &format!("other{i}"), &bytes(90, i as u8)).unwrap();
+                }
+                if old > 0 {
+                    write_stream(fs, file, "s", &bytes(old, 3)).unwrap();
+                }
+            },
+            |fs| write_stream(fs, find(fs, "f").unwrap(), "s", &value).is_ok(),
+            |again, _| {
+                let file = find(again, "f").expect("the file stays");
+                assert_eq!(content(again, file), payload());
+                let got = stream(again, file, "s");
+                assert!(got == before || got.as_ref() == Some(&after), "old or new");
+                for i in 0..had {
+                    let other = stream(again, file, &format!("other{i}")).expect("kept");
+                    assert_eq!(other, bytes(90, i as u8));
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn a_cut_during_remove_xattr_never_leaves_damage() {
+    for (had, len) in [(0usize, 100usize), (0, 20_000), (30, 20_000)] {
+        let value = bytes(len, 3);
+        cuts(
+            &big(),
+            |fs| {
+                let file = put(fs, fs.root(), "f", &payload());
+                for i in 0..had {
+                    write_stream(fs, file, &format!("other{i}"), &bytes(90, i as u8)).unwrap();
+                }
+                write_stream(fs, file, "s", &bytes(len, 3)).unwrap();
+            },
+            |fs| fs.remove_xattr(find(fs, "f").unwrap(), "s").is_ok(),
+            |again, _| {
+                let file = find(again, "f").expect("the file stays");
+                assert_eq!(content(again, file), payload());
+                let got = stream(again, file, "s");
+                assert!(got.is_none() || got.as_ref() == Some(&value));
+            },
+        );
+    }
+}
+
+#[test]
+fn streams_work_in_a_batch() {
+    let f = fixture();
+    let (fs, t) = mounted(&f);
+    let root = fs.root();
+    fs.batch(&mut |w| {
+        let d = dir(w, root, "d");
+        write_stream(w, d, "a", b"one")?;
+        write_stream(w, d, "b", b"two")?;
+        w.remove_xattr(d, "a")
+    })
+    .unwrap();
+    let d = find(&fs, "d").unwrap();
+    assert_eq!(stream_names(&fs, d), ["b"]);
     fs.close().unwrap();
     assert_clean(&f, &t);
 }

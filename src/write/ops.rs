@@ -79,6 +79,8 @@ pub(crate) enum What {
     Attributes,
     /// One more name for it (`link`).
     Link,
+    /// Writing or removing a named stream.
+    Streams,
 }
 
 fn le32(b: &[u8], at: usize) -> Option<u32> {
@@ -119,7 +121,7 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
         || rec.attrs.iter().any(|a| {
             a.ty == attr::LOGGED_UTILITY_STREAM && a.name.iter().copied().eq("$EFS".encode_utf16())
         });
-    if encrypted && matches!(what, What::Overwrite) {
+    if encrypted && matches!(what, What::Overwrite | What::Streams) {
         return Some("This file is encrypted (EFS): its content cannot be changed");
     }
     if has(attr::REPARSE_POINT) {
@@ -612,7 +614,7 @@ impl Vol {
 
     // ---- data ----
 
-    fn data_attr(&self, s: Stored) -> Attr {
+    pub(crate) fn data_attr(&self, s: Stored) -> Attr {
         match s.resident {
             Some(bytes) => {
                 let mut a = Attr::resident(attr::DATA, "", bytes);
@@ -1554,10 +1556,17 @@ impl Vol {
 }
 
 /// How many bytes a folder's `$INDEX_ROOT` value may take in its record.
+/// Named streams do not count against it: they move to extension records.
+/// A record that overflows without them gives the root the room it has in an
+/// extension record of its own.
 pub(crate) fn root_limit_of(rec: &Rec, rs: usize) -> Result<usize> {
     let mut r = rec.clone();
-    r.attrs.retain(|a| a.ty != attr::INDEX_ROOT);
+    r.attrs
+        .retain(|a| a.ty != attr::INDEX_ROOT && !(a.ty == attr::DATA && !a.name.is_empty()));
     let used = r.used_len(rs)?;
+    if used >= rs {
+        return Ok(rs.saturating_sub(0x80) & !7);
+    }
     Ok(rs.saturating_sub(used).saturating_sub(0x20) & !7)
 }
 

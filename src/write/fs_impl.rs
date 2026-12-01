@@ -235,6 +235,27 @@ impl FileSystemWrite for NtfsWrite {
         })
     }
 
+    fn write_xattr(
+        &self,
+        node: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let mut v = self.lock();
+        v.room_for(&self.reader, node.0)?;
+        v.transact(&self.reader, |v| {
+            v.do_write_xattr(node.0, name, data, len, progress)
+        })
+    }
+
+    fn remove_xattr(&self, node: NodeId, name: &str) -> Result<()> {
+        let mut v = self.lock();
+        v.room_for(&self.reader, node.0)?;
+        v.transact(&self.reader, |v| v.do_remove_xattr(node.0, name))
+    }
+
     fn link(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
         let mut v = self.lock();
         v.room_for(&self.reader, node.0)?;

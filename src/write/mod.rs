@@ -27,6 +27,7 @@ pub mod ops;
 pub mod record;
 pub mod runs;
 pub mod stream;
+mod stream_ops;
 pub(crate) mod usn;
 pub mod volume;
 
