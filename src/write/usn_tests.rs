@@ -10,6 +10,7 @@ use std::sync::Arc;
 use super::engine::{NtfsWrite, mount_writable};
 use super::engine_tests::{assert_clean_since, baseline, crash_cuts_on, opts, put};
 use super::fixture::Fixture;
+use super::n4_tests::cuts;
 use super::usn::{Event, reason};
 use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes, NodeId};
 use atlas_fs_core::io::block::MemTarget;
@@ -141,6 +142,116 @@ fn clean_for(t: &MemTarget, fx: Fixture) {
     b.extend(baseline());
     b.push("the volume is marked dirty".into());
     assert_clean_since(t, &b);
+}
+
+#[test]
+fn links_streams_and_reparse_points_log_their_reasons() {
+    let (fs, t) = jwritable(65536, 16384);
+    let root = fs.root();
+    let d = fs.create_dir(root, "d", &NewTimes::default()).unwrap();
+    let f = put(&fs, root, "f", b"");
+    let go = &mut |_| std::ops::ControlFlow::Continue(());
+    let from = journal(&fs, &t).0.len();
+    let since = |from: usize| -> Vec<(u32, String, u64)> {
+        journal(&fs, &t).0[from..]
+            .iter()
+            .map(|r| (r.reason, r.name.clone(), r.parent & 0xFFFF_FFFF))
+            .collect()
+    };
+    let row = |reason: u32, name: &str, parent: u64| (reason, name.to_owned(), parent);
+    // A hard link: the new name in its folder (measured).
+    fs.link(f, d, "g").unwrap();
+    assert_eq!(
+        since(from),
+        [row(0x1_0000, "g", d.0), row(0x8001_0000, "g", d.0)]
+    );
+    // A new stream: added, closed, written, closed (measured).
+    let from = journal(&fs, &t).0.len();
+    fs.write_xattr(f, "s", &mut &b"abc"[..], 3, go).unwrap();
+    assert_eq!(
+        since(from),
+        [
+            row(0x20_0000, "f", 5),
+            row(0x8020_0000, "f", 5),
+            row(0x20, "f", 5),
+            row(0x8000_0020, "f", 5),
+        ]
+    );
+    // Replaced: truncated and written; removed: a stream change.
+    let from = journal(&fs, &t).0.len();
+    fs.write_xattr(f, "s", &mut &b"wxyz"[..], 4, go).unwrap();
+    fs.remove_xattr(f, "s").unwrap();
+    assert_eq!(
+        since(from),
+        [
+            row(0x40, "f", 5),
+            row(0x60, "f", 5),
+            row(0x8000_0060, "f", 5),
+            row(0x20_0000, "f", 5),
+            row(0x8020_0000, "f", 5),
+        ]
+    );
+    // One name of two goes.
+    let from = journal(&fs, &t).0.len();
+    fs.remove_name(d, "g").unwrap();
+    assert_eq!(
+        since(from),
+        [row(0x1_0000, "g", d.0), row(0x8001_0000, "g", d.0)]
+    );
+    // A link to a path: created, then the reparse point.
+    let from = journal(&fs, &t).0.len();
+    let l = fs
+        .create_link(
+            root,
+            "l",
+            "d",
+            atlas_fs_core::fs::LinkKind::Symlink { directory: true },
+            &NewTimes::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        since(from),
+        [
+            row(0x100, "l", 5),
+            row(0x10_0100, "l", 5),
+            row(0x8010_0100, "l", 5),
+        ]
+    );
+    let rows = journal(&fs, &t).0;
+    assert_eq!(rows.last().unwrap().attrs, 0x410, "a folder link");
+    assert_eq!(si_usn(&fs, l), rows.last().unwrap().usn);
+    fs.close().unwrap();
+    clean_for(&t, jfix(65536, 16384));
+}
+
+#[test]
+fn a_cut_during_a_stream_write_or_a_link_leaves_a_good_journal() {
+    let setup = |fs: &NtfsWrite| {
+        put(fs, fs.root(), "f", b"data");
+    };
+    let none = |_: &crate::Ntfs, _| {};
+    let f = jfix(65536, 16384);
+    cuts(
+        &f,
+        setup,
+        |fs| {
+            let f = fs.lookup(fs.root(), "f").unwrap().unwrap();
+            fs.write_xattr(f, "s", &mut &b"abc"[..], 3, &mut |_| {
+                std::ops::ControlFlow::Continue(())
+            })
+            .is_ok()
+        },
+        none,
+    );
+    cuts(
+        &f,
+        setup,
+        |fs| {
+            let f = fs.lookup(fs.root(), "f").unwrap().unwrap();
+            fs.link(f, fs.root(), "g").is_ok()
+        },
+        none,
+    );
 }
 
 #[test]

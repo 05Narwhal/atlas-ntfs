@@ -902,14 +902,18 @@ impl Vol {
         if rec.flags & IS_DIR != 0 && !self.dir(n)?.w.entries(1)?.is_empty() {
             return Err(Error::NotEmpty);
         }
-        self.usn_note(Event {
-            n,
-            file_ref: file_ref(n, rec.seq),
-            parent: main.parent,
-            attrs: usn::win32_attrs(si_attributes(&rec).unwrap_or(0), rec.flags & IS_DIR != 0),
-            name: main.name.clone(),
-            bit: reason::FILE_DELETE,
-        });
+        // The object id goes first, so that the delete is the close record.
+        let id_goes = links::object_id(&rec).map(|_| reason::OBJECT_ID_CHANGE);
+        for bit in id_goes.into_iter().chain([reason::FILE_DELETE]) {
+            self.usn_note(Event {
+                n,
+                file_ref: file_ref(n, rec.seq),
+                parent: main.parent,
+                attrs: usn::win32_attrs(si_attributes(&rec).unwrap_or(0), rec.flags & IS_DIR != 0),
+                name: main.name.clone(),
+                bit,
+            });
+        }
         self.drop_view_entries(n, &rec)?;
         let mut by_parent: BTreeMap<u64, Vec<NameValue>> = BTreeMap::new();
         for (_, v) in names {

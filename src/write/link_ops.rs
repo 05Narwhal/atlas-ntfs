@@ -14,13 +14,26 @@ use super::engine::Vol;
 use super::links;
 use super::names::{self, NameValue};
 use super::ops::{self, What, restriction};
-use super::record::file_ref;
+use super::record::{Rec, file_ref};
 use super::stream::refuse;
+use super::usn::{self, Event, reason};
 use crate::le::other;
 use crate::record::{IS_DIR, REF_MASK};
 use atlas_fs_core::error::{Error, Location, Result};
 
 const STRUCTURE: &str = "NTFS write";
+
+/// The journal's record of a name that `n` gained or lost.
+fn link_event(n: u64, rec: &Rec, name: &NameValue) -> Event {
+    Event {
+        n,
+        file_ref: file_ref(n, rec.seq),
+        parent: name.parent,
+        attrs: usn::win32_attrs(ops::si_attributes(rec).unwrap_or(0), false),
+        name: name.name.clone(),
+        bit: reason::HARD_LINK_CHANGE,
+    }
+}
 /// A record that gains a name is written before the folders' index blocks and
 /// roots (design §4.3: a file's record before its parent's entry).
 const P_GAINS_NAME: u8 = 9;
@@ -63,6 +76,8 @@ impl Vol {
         links::add_link(&mut rec, &value)?;
         self.txn.mutating = true;
         let reference = file_ref(n, rec.seq);
+        // The record carries the new name, in the new folder.
+        self.usn_note(link_event(n, &rec, &value));
         self.insert_names(new_parent, reference, std::slice::from_ref(&value), name)?;
         ops::touch_with(&mut self.file(new_parent)?.rec, now, Some(now));
         let l = self.file(n)?;
@@ -117,6 +132,9 @@ impl Vol {
         let now = self.now();
         ops::touch_with(&mut new, now, None);
         self.txn.mutating = true;
+        if let Some(gone) = removed.names.iter().find(|v| v.namespace != dos::DOS) {
+            self.usn_note(link_event(n, &new, gone));
+        }
         self.remove_entries(parent, n, &removed.names)?;
         ops::touch_with(&mut self.file(parent)?.rec, now, Some(now));
         let l = self.file(n)?;

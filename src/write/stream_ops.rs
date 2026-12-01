@@ -17,6 +17,7 @@ use super::links;
 use super::ops::{self, What, restriction};
 use super::record::{Rec, Value};
 use super::stream::refuse;
+use super::usn::reason;
 use crate::attr;
 use crate::node::MAX_STREAMS;
 use crate::runs::Run;
@@ -97,8 +98,9 @@ impl Vol {
                 what: "too many streams",
             });
         }
+        let new_stream = stored.is_none();
         let units = stored.unwrap_or(wanted);
-        let (old_runs, _) = take_stream(&mut rec, &units);
+        let (old_runs, old_len) = take_stream(&mut rec, &units);
         let room = rec.resident_room(self.rs, units.len())?;
         let opts = DataOpts {
             holes: &[],
@@ -117,6 +119,19 @@ impl Vol {
         self.txn.mutating = true;
         self.txn.free_runs.extend(old_runs);
         self.file(n)?.rec = rec;
+        // As Windows logs it: a new stream is added (measured: stream change,
+        // close) and then written (named data extend, close).
+        if new_stream {
+            self.usn_note_file(n, reason::STREAM_CHANGE)?;
+            if len > 0 {
+                self.usn_note_file(n, reason::CLOSE)?;
+            }
+        } else if old_len > 0 {
+            self.usn_note_file(n, reason::NAMED_DATA_TRUNCATION)?;
+        }
+        if len > 0 {
+            self.usn_note_file(n, reason::NAMED_DATA_EXTEND)?;
+        }
         Ok(())
     }
 
@@ -135,6 +150,6 @@ impl Vol {
         self.txn.mutating = true;
         self.txn.free_runs.extend(old_runs);
         self.file(n)?.rec = rec;
-        Ok(())
+        self.usn_note_file(n, reason::STREAM_CHANGE)
     }
 }

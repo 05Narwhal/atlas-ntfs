@@ -16,6 +16,7 @@ use super::links;
 use super::ops::{self, New};
 use super::record::{Rec, Value, align8, file_ref};
 use super::stream;
+use super::usn::reason;
 use crate::attr;
 use crate::le::other;
 use crate::record::REF_MASK;
@@ -160,6 +161,7 @@ impl Vol {
             reparse: Some(value),
         };
         let n = self.new_item(parent, name, item)?;
+        self.usn_note_file(n, reason::REPARSE_POINT_CHANGE)?;
         let seq = self.file(n)?.rec.seq;
         let d = self.view_index(index, "$R")?;
         match d.w.insert(links::reparse_entry(tag, file_ref(n, seq)))? {

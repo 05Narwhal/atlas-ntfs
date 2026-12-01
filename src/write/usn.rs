@@ -52,6 +52,12 @@ const SPARSE: u16 = 0x8000;
 pub(crate) mod reason {
     pub const DATA_EXTEND: u32 = 0x2;
     pub const DATA_TRUNCATION: u32 = 0x4;
+    pub const NAMED_DATA_EXTEND: u32 = 0x20;
+    pub const NAMED_DATA_TRUNCATION: u32 = 0x40;
+    pub const HARD_LINK_CHANGE: u32 = 0x1_0000;
+    pub const OBJECT_ID_CHANGE: u32 = 0x8_0000;
+    pub const REPARSE_POINT_CHANGE: u32 = 0x10_0000;
+    pub const STREAM_CHANGE: u32 = 0x20_0000;
     pub const FILE_CREATE: u32 = 0x100;
     pub const FILE_DELETE: u32 = 0x200;
     pub const SECURITY_CHANGE: u32 = 0x800;
@@ -59,6 +65,9 @@ pub(crate) mod reason {
     pub const RENAME_NEW_NAME: u32 = 0x2000;
     pub const BASIC_INFO_CHANGE: u32 = 0x8000;
     pub const COMPRESSION_CHANGE: u32 = 0x2_0000;
+    /// As an event's bit: the handle closes here. Its close record is written
+    /// and the file's mask starts again (Windows adds a stream with one
+    /// handle and writes it with another).
     pub const CLOSE: u32 = 0x8000_0000;
 }
 
@@ -302,6 +311,12 @@ impl Vol {
             let mut usn = 0;
             let mut last: Option<&Event> = None;
             for (i, e) in list.iter().enumerate() {
+                if e.bit == reason::CLOSE {
+                    usn = emit(e, mask | reason::CLOSE, now, &mut out, &mut pos);
+                    mask = 0;
+                    last = None;
+                    continue;
+                }
                 // The old name of a rename is a record of its own: the mask the
                 // new name and the close carry does not include it (measured).
                 let own = e.bit == reason::RENAME_OLD_NAME;
