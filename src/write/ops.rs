@@ -105,16 +105,19 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
     {
         return Some("This is a system file of the volume");
     }
+    let has = |ty: u32| rec.attrs.iter().any(|a| a.ty == ty);
+    // A case-sensitive folder has 1 at 0x28 (measured). Windows' own symbolic
+    // links and junctions have 0x20 there (measured), and nothing is ever
+    // looked up inside one: only the case bit counts on a reparse point.
     let std = rec.find(attr::STANDARD_INFORMATION, &[]);
     if let Some(Attr {
         value: Value::Resident { data, .. },
         ..
     }) = std
-        && le32(data, 0x28).is_some_and(|v| v != 0)
+        && le32(data, 0x28).is_some_and(|v| v != 0 && (v & 1 != 0 || !has(attr::REPARSE_POINT)))
     {
         return Some("This folder is case sensitive: not supported yet");
     }
-    let has = |ty: u32| rec.attrs.iter().any(|a| a.ty == ty);
     let encrypted = rec
         .attrs
         .iter()

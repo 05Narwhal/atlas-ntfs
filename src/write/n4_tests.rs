@@ -1196,6 +1196,48 @@ fn a_cut_during_a_move_or_removal_of_a_link_never_leaves_damage() {
     }
 }
 
+/// Sets the `u32` at 0x28 of the item's `$STANDARD_INFORMATION`.
+fn set_case_field(fs: &NtfsWrite, n: NodeId, value: u32) {
+    let mut v = fs.lock();
+    v.transact(&fs.reader, |v| {
+        for a in &mut v.file(n.0)?.rec.attrs {
+            if a.ty == crate::attr::STANDARD_INFORMATION
+                && let Value::Resident { data, .. } = &mut a.value
+            {
+                data[0x28..0x2C].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_link_as_windows_leaves_it_is_not_taken_for_a_case_sensitive_folder() {
+    let f = linked();
+    let (fs, t) = mounted(&f);
+    let root = fs.root();
+    let j = make_link(&fs, root, "j", "C:\\data", LinkKind::Junction).unwrap();
+    set_case_field(&fs, j, 0x20);
+    fs.rename(j, root, "moved").unwrap();
+    write_stream(&fs, j, "s", b"v").unwrap();
+    fs.remove(j).unwrap();
+    // The case bit still refuses, on a link too, and so does any value on a
+    // plain folder.
+    let k = make_link(&fs, root, "k", "C:\\data", LinkKind::Junction).unwrap();
+    set_case_field(&fs, k, 0x21);
+    let d = dir(&fs, root, "d");
+    set_case_field(&fs, d, 0x20);
+    for n in [k, d] {
+        assert!(fs.rename(n, root, "no").is_err());
+        assert!(fs.remove(n).is_err());
+        assert!(write_stream(&fs, n, "s", b"v").is_err());
+    }
+    assert!(fs.create_dir(d, "inside", &NewTimes::default()).is_err());
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+}
+
 /// The reparse tag the folder's entry of `name` carries.
 fn listed_reparse(fs: &NtfsWrite, dir: NodeId, name: &str) -> u32 {
     let mut v = fs.lock();
