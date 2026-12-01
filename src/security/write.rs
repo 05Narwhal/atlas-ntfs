@@ -112,7 +112,9 @@ pub(crate) fn security_refusal(rec: &Rec, n: u64) -> Option<&'static str> {
     if n < FIRST_USER && n != ROOT {
         return Some(SYSTEM);
     }
-    let names = links::names_of(rec).ok()?;
+    let Ok(names) = links::names_of(rec) else {
+        return Some("This item's names cannot be read");
+    };
     for (_, v) in names {
         let parent = v.parent & crate::record::REF_MASK;
         if parent == EXTEND {

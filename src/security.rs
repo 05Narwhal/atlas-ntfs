@@ -1274,8 +1274,9 @@ mod volume_tests {
         // A damaged or hostile one is an error, never a panic and never raw bytes.
         assert!(fs.security(node(25)).is_err());
         assert!(fs.security(node(19)).is_err());
-        // A non-resident one is not read: the node has no descriptor to show.
-        assert!(fs.security(node(24)).unwrap().is_none());
+        // A non-resident one (mkntfs) is read from its clusters when asked
+        // for: these hold no descriptor, so it is an error.
+        assert!(fs.security(node(24)).is_err());
     }
 
     #[test]

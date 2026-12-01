@@ -216,7 +216,7 @@ fn check_secure(
         match secure.check(*id)? {
             Some(c) if c.primary_valid && c.mirror_valid && c.identical => {}
             Some(c) if c.primary_valid || c.mirror_valid => r.add(
-                Kind::Orphan,
+                Kind::Corrupt,
                 format!("the two $SDS copies of security id {id} differ"),
             ),
             _ => r.add(

@@ -237,6 +237,41 @@ fn a_volume_without_secure_indexes_keeps_the_parents_id() {
 }
 
 #[test]
+fn an_sii_entry_past_the_end_of_sds_stops_descriptor_writes_only() {
+    let f = fixture();
+    let (fs, t) = mounted(&f);
+    let a = owned_by(1001);
+    set(&fs, fs.root(), &a);
+    fs.close().unwrap();
+    // Record 9's `$SII` entry for id 0x100: make its length run past `$SDS`.
+    let mut img = t.snapshot();
+    let mut needle = super::hash(&a).to_le_bytes().to_vec();
+    needle.extend_from_slice(&0x100u32.to_le_bytes());
+    needle.extend_from_slice(&0u64.to_le_bytes());
+    let record = crate::write::fixture::MFT_AT + 9 * crate::write::fixture::CLUSTER;
+    let hits: Vec<usize> = (record..record + crate::write::fixture::CLUSTER - 20)
+        .filter(|&at| img[at..at + needle.len()] == needle[..])
+        .collect();
+    assert!(!hits.is_empty(), "the entry is in record 9");
+    for at in hits {
+        img[at + 16..at + 20].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+    }
+    let t = Arc::new(MemTarget::new(img));
+    let fs = mount_writable(t.clone(), opts()).expect("mounts");
+    // A folder that would pass permissions on: no descriptor can be read, so
+    // the child shares the parent's id.
+    let d = dir(&fs, fs.root(), "d");
+    assert_eq!(id_of(&fs, d), 0x100);
+    let before = t.snapshot();
+    assert!(
+        fs.set_security(d, &owned_by(2), ApplySecurity::ThisItem)
+            .is_err()
+    );
+    assert_eq!(t.snapshot(), before);
+    put(&fs, d, "f", b"x");
+}
+
+#[test]
 fn many_descriptors_split_the_secure_indexes() {
     let f = fixture();
     let (fs, t) = mounted(&f);
@@ -330,15 +365,11 @@ fn outside_images_take_descriptors() {
         let before = problems();
         let fs = mount_writable(part.clone(), Default::default()).unwrap();
         let root = fs.root();
-        // The reader reads a resident root descriptor only (Windows); mkntfs
-        // keeps its own in clusters.
         let had = fs
             .security(root)
             .unwrap()
-            .map_or_else(|| owned_by(7), |d| d.to_vec());
-        if fs.security(root).unwrap().is_none() {
-            set(&fs, root, &had);
-        }
+            .expect("the root has a descriptor")
+            .to_vec();
         let top = dir(&fs, root, "s5");
         assert_eq!(
             read(&fs, top),
@@ -366,6 +397,13 @@ fn outside_images_take_descriptors() {
                 many.push(rid);
             }
             assert_eq!(read(&fs, t), owned_by(12_499));
+            // The last entry is in `$SDS`'s second block pair.
+            let reader = crate::mount(part.clone() as Arc<dyn BlockSource>).unwrap();
+            let node = reader.ctx().load(super::SECURE_RECORD).unwrap();
+            let secure = super::Secure::new(node).unwrap();
+            let last = secure.locate(id_of(&fs, t)).unwrap().expect("stored");
+            assert!(last.offset >= 0x8_0000, "{last:?}");
+            println!("{name}: the last entry is at {:#x}", last.offset);
             let bulk = dir(&fs, top, "bulk");
             let start = std::time::Instant::now();
             for i in 0..10_000 {

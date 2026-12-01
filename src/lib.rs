@@ -350,6 +350,29 @@ impl Ntfs {
         Tree::new(root, n.alloc, dir.0)
     }
 
+    /// A non-resident `$SECURITY_DESCRIPTOR`, as `mkntfs` leaves the root.
+    /// Read only when asked for, not with every node.
+    fn own_security_in_clusters(&self, node: u64) -> Result<Option<Arc<[u8]>>> {
+        for a in self.ctx().attributes(node)? {
+            if a.ty == attr::SECURITY_DESCRIPTOR
+                && a.name.is_empty()
+                && let node::RawBody::NonResident(data) = &a.body
+            {
+                let len = usize::try_from(data.len())
+                    .ok()
+                    .filter(|&n| n <= security::MAX_DESCRIPTOR);
+                let Some(len) = len else {
+                    return Ok(None);
+                };
+                let mut raw = vec![0u8; len];
+                data.read_at(0, &mut raw)?;
+                security::Descriptor::parse(&raw)?;
+                return Ok(Some(Arc::from(raw)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Drops what was read of `$Secure` (the writer added to it).
     pub(crate) fn forget_secure(&self) {
         *self.secure.lock().unwrap_or_else(PoisonError::into_inner) = security::Cache::default();
@@ -680,7 +703,7 @@ impl FileSystem for Ntfs {
                     security::Descriptor::parse(&raw)?;
                     Ok(Some(Arc::from(raw)))
                 }
-                _ => Ok(None),
+                _ => self.own_security_in_clusters(node.0),
             };
         };
         if let Some(found) = self
