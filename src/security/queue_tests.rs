@@ -21,13 +21,22 @@ const FULL: u32 = 0x1F_01FF;
 /// A descriptor owned by user `rid`: full control for Administrators (the
 /// check script reads the files), the system and that user, inherited below.
 fn granting(rid: u32) -> Vec<u8> {
+    with_flags(rid, BOTH)
+}
+
+/// The same for a file: no entry says anything about items below.
+fn granting_file(rid: u32) -> Vec<u8> {
+    with_flags(rid, 0)
+}
+
+fn with_flags(rid: u32, flags: u8) -> Vec<u8> {
     let user = sid(&format!("S-1-5-21-1-2-3-{rid}"));
     let admins = sid("S-1-5-32-544");
     let system = sid("S-1-5-18");
     let list = acl(&[
-        ace(ace_type::ALLOWED, BOTH, FULL, &admins),
-        ace(ace_type::ALLOWED, BOTH, FULL, &system),
-        ace(ace_type::ALLOWED, BOTH, FULL, &user),
+        ace(ace_type::ALLOWED, flags, FULL, &admins),
+        ace(ace_type::ALLOWED, flags, FULL, &system),
+        ace(ace_type::ALLOWED, flags, FULL, &user),
     ]);
     descriptor(Some(&user), Some(&system), Some(Some(&list)), 0)
 }
@@ -94,6 +103,10 @@ fn image(
     usn: &[&str],
     change: impl FnOnce(&NtfsWrite) -> Vec<String>,
 ) {
+    // An image that is queued keeps its report: it is not written again.
+    if queue.join(format!("{name}.vhd")).exists() {
+        return;
+    }
     let part = copy_of(bases, queue, base, name);
     let problems = || -> Vec<String> {
         crate::check::check(part.clone() as Arc<dyn BlockSource>)
@@ -168,14 +181,14 @@ fn write_security_images_for_windows() {
 
     image(
         dirs,
-        ("base-4k", "s5-set"),
+        ("base-4k", "s5b-set"),
         "set_security on a folder and a file; a file created after in the folder inherits",
         &[],
         |fs| {
             let top = dir(fs, fs.root(), "s5");
             set(fs, top, &granting(1001));
             let own = put(fs, top, "own.txt", b"set after");
-            set(fs, own, &granting(1002));
+            set(fs, own, &granting_file(1002));
             put(fs, top, "child.txt", b"inherits");
             vec![
                 entry("s5", None, &["S-1-5-21-1-2-3-1001:(OI)(CI)(F)"]),
@@ -211,12 +224,12 @@ fn write_security_images_for_windows() {
 
     image(
         dirs,
-        ("usn-on", "s5-push"),
+        ("usn-on", "s5b-push"),
         "the first stored descriptor pushes the resident $SII leaf into a block; the change journal",
         &["Security change"],
         |fs| {
             let f = put(fs, fs.root(), "secured.txt", b"journaled");
-            set(fs, f, &granting(1004));
+            set(fs, f, &granting_file(1004));
             vec![entry(
                 "secured.txt",
                 Some(b"journaled"),
@@ -227,13 +240,13 @@ fn write_security_images_for_windows() {
 
     image(
         dirs,
-        ("base-4k", "s5-cross"),
+        ("base-4k", "s5b-cross"),
         "2,500 descriptors: $SDS past its first 256 KiB pair, index splits, record 9 with an attribute list",
         &[],
         |fs| {
             let target = put(fs, fs.root(), "target.txt", b"many");
             for rid in 0..2500u32 {
-                set(fs, target, &granting(10_000 + rid));
+                set(fs, target, &granting_file(10_000 + rid));
             }
             put(fs, fs.root(), "first.txt", b"still readable");
             vec![
