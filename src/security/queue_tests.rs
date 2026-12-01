@@ -4,11 +4,13 @@
 //! Images for Windows' own check (`check-ntfs.ps1`): the engine changes a copy
 //! of a Windows-made base, one kind of `$Secure` change per image.
 
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
+use super::below::{Below, apply_below};
 use super::tests::{ace, acl, descriptor, sid};
-use super::{ace_flags, ace_type};
+use super::{Descriptor, Sid, ace_flags, ace_type};
 use crate::write::engine::{NtfsWrite, mount_writable};
 use crate::write::engine_tests::put;
 use atlas_fs_core::fs::{ApplySecurity, FileSystem, FileSystemWrite, NewTimes, NodeId};
@@ -255,4 +257,103 @@ fn write_security_images_for_windows() {
             ]
         },
     );
+
+    for (name, mode, note) in [
+        (
+            "s5-reinherit",
+            Below::Propagate,
+            "a folder's new inheritable entries passed on to what is below it; own entries kept",
+        ),
+        (
+            "s5-replace",
+            Below::Replace,
+            "replace all child permissions below a folder, a protected child included",
+        ),
+    ] {
+        image(dirs, ("base-4k", name), note, &[], |fs| {
+            let top = dir(fs, fs.root(), "s5");
+            set(fs, top, &granting(1005));
+            let sub = dir(fs, top, "sub");
+            put(fs, sub, "deep.txt", b"two levels");
+            let own = put(fs, top, "own.txt", b"own entry");
+            let mut mine = Descriptor::parse(&fs.security(own).unwrap().unwrap()).unwrap();
+            mine.set_rights(&Sid::parse_str("S-1-1-0").unwrap(), true, FULL, 0);
+            set(fs, own, &mine.to_bytes().unwrap());
+            for n in 0..1100u32 {
+                put(fs, sub, &format!("f{n:04}.txt"), b"x");
+            }
+            let report = apply_below(fs, fs, top, &granting(1006), mode, &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .expect("walks");
+            assert_eq!((report.changed, report.skipped), (1103, 0), "{report:?}");
+            let own_lines: &[&str] = match mode {
+                Below::Propagate => &["Everyone:(F)", "S-1-5-21-1-2-3-1006:(I)(F)"],
+                Below::Replace => &["S-1-5-21-1-2-3-1006:(I)(F)"],
+            };
+            vec![
+                entry("s5/own.txt", Some(b"own entry"), own_lines),
+                entry("s5/sub", None, &["S-1-5-21-1-2-3-1006:(I)(OI)(CI)(F)"]),
+                entry(
+                    "s5/sub/deep.txt",
+                    Some(b"two levels"),
+                    &["S-1-5-21-1-2-3-1006:(I)(F)"],
+                ),
+                entry(
+                    "s5/sub/f1099.txt",
+                    Some(b"x"),
+                    &["S-1-5-21-1-2-3-1006:(I)(F)"],
+                ),
+            ]
+        });
+    }
+}
+
+/// `Y3_S5_BASES=<bases dir> Y3_S5_QUEUE=<scratch dir>`: how long a walk of
+/// 10,000 files takes on a Windows-made volume.
+#[test]
+#[ignore = "a measurement: set Y3_S5_BASES and Y3_S5_QUEUE, run in release"]
+#[allow(clippy::print_stdout)]
+fn time_a_walk_of_10_000_items() {
+    let (Some(bases), Some(queue)) = (
+        std::env::var_os("Y3_S5_BASES"),
+        std::env::var_os("Y3_S5_QUEUE"),
+    ) else {
+        return;
+    };
+    let part = copy_of(
+        Path::new(&bases),
+        Path::new(&queue),
+        "base-4k",
+        "walk-timing",
+    );
+    let fs = mount_writable(part, Default::default()).expect("mounts");
+    let top = dir(&fs, fs.root(), "walk");
+    set(&fs, top, &granting(1005));
+    fs.batch(&mut |w| {
+        for n in 0..10_000u32 {
+            w.create_file(
+                top,
+                &format!("f{n:05}.txt"),
+                &mut &b""[..],
+                0,
+                &NewTimes::default(),
+                &mut |_| ControlFlow::Continue(()),
+            )?;
+        }
+        Ok(())
+    })
+    .expect("creates");
+    let started = std::time::Instant::now();
+    let report = apply_below(
+        &fs,
+        &fs,
+        top,
+        &granting(1006),
+        Below::Propagate,
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .expect("walks");
+    println!("{} changed in {:?}", report.changed, started.elapsed());
+    fs.close().expect("closes");
 }

@@ -46,8 +46,8 @@ const MAX_CACHED: usize = 1024;
 /// its closing zero).
 const SDH_TAIL: [u8; 3] = [0x49, 0x00, 0x49];
 /// MFT records below this are the volume's own files (the root, 5, apart).
-const FIRST_USER: u64 = 24;
-const ROOT: u64 = 5;
+pub(super) const FIRST_USER: u64 = 24;
+pub(super) const ROOT: u64 = 5;
 const EXTEND: u64 = 11;
 
 /// Where one descriptor is in `$SDS`.
@@ -474,6 +474,9 @@ impl Vol {
             return Err(refuse(why));
         }
         let own = rec.find(attr::SECURITY_DESCRIPTOR, &[]);
+        // From here a failure leaves staged changes (a new `$SDS` entry,
+        // the record) that a batch cannot take back on their own.
+        self.txn.mutating = true;
         let id = self.secure_store(descriptor)?;
         if own.is_none() && std_security_id(&rec) == Some(id) {
             return Ok(());

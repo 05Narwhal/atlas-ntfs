@@ -26,6 +26,9 @@ use super::node::{Data, Node};
 use atlas_fs_core::error::{Error, Location, Result};
 use atlas_fs_core::io::block::BlockSource;
 
+pub mod below;
+#[cfg(test)]
+mod below_tests;
 pub mod edit;
 mod encode;
 pub mod inherit;

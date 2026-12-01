@@ -21,7 +21,7 @@ const BOTH: u8 = ace_flags::OBJECT_INHERIT | ace_flags::CONTAINER_INHERIT;
 
 /// A descriptor owned by user `rid` that gives that user and the system full
 /// control of a folder and everything below.
-fn owned_by(rid: u32) -> Vec<u8> {
+pub(super) fn owned_by(rid: u32) -> Vec<u8> {
     let user = sid(&format!("S-1-5-21-1-2-3-{rid}"));
     let system = sid("S-1-5-18");
     let list = acl(&[
@@ -38,7 +38,7 @@ fn inherited_from(parent: &[u8], is_dir: bool) -> Vec<u8> {
         .unwrap()
 }
 
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     Fixture {
         nonres_mft_bitmap: true,
         secure_indexes: true,
@@ -48,13 +48,13 @@ fn fixture() -> Fixture {
     }
 }
 
-fn mounted(f: &Fixture) -> (NtfsWrite, Arc<MemTarget>) {
+pub(super) fn mounted(f: &Fixture) -> (NtfsWrite, Arc<MemTarget>) {
     let t = Arc::new(MemTarget::new(f.build()));
     (mount_writable(t.clone(), opts()).expect("mounts"), t)
 }
 
 /// What the checker finds beyond what it finds on the untouched fixture.
-fn assert_nothing_new(t: &MemTarget, f: &Fixture) {
+pub(super) fn assert_nothing_new(t: &MemTarget, f: &Fixture) {
     let before: Vec<String> = crate::check::check(Arc::new(MemTarget::new(f.build())))
         .problems
         .into_iter()
@@ -69,11 +69,11 @@ fn assert_nothing_new(t: &MemTarget, f: &Fixture) {
     assert!(new.is_empty(), "{new:?}");
 }
 
-fn read(fs: &NtfsWrite, node: NodeId) -> Vec<u8> {
+pub(super) fn read(fs: &NtfsWrite, node: NodeId) -> Vec<u8> {
     fs.security(node).expect("reads").expect("has one").to_vec()
 }
 
-fn id_of(fs: &NtfsWrite, node: NodeId) -> u32 {
+pub(super) fn id_of(fs: &NtfsWrite, node: NodeId) -> u32 {
     let l = fs.lock().load_file(node.0).expect("loads");
     let a = l.rec.find(attr::STANDARD_INFORMATION, &[]).expect("SI");
     match &a.value {
@@ -85,12 +85,12 @@ fn id_of(fs: &NtfsWrite, node: NodeId) -> u32 {
     }
 }
 
-fn set(fs: &NtfsWrite, node: NodeId, d: &[u8]) {
+pub(super) fn set(fs: &NtfsWrite, node: NodeId, d: &[u8]) {
     fs.set_security(node, d, ApplySecurity::ThisItem)
         .expect("sets");
 }
 
-fn dir(fs: &NtfsWrite, parent: NodeId, name: &str) -> NodeId {
+pub(super) fn dir(fs: &NtfsWrite, parent: NodeId, name: &str) -> NodeId {
     fs.create_dir(parent, name, &NewTimes::default())
         .expect("creates")
 }

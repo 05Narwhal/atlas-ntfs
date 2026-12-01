@@ -128,7 +128,8 @@ impl FileSystemWrite for NtfsWrite {
 
     /// Many new items and renames with one commit per
     /// [`BATCH_OPS`](super::engine::BATCH_OPS): `create_dir`, `create_file`,
-    /// `create_file_with` and `rename` are staged; any other call commits what
+    /// `create_file_with`, `rename` and `set_security` of one item are
+    /// staged; any other call commits what
     /// is staged first. What is staged is not seen by reads until it is
     /// committed. An operation that fails after it began to change the volume
     /// (a full volume) drops the whole uncommitted group, and `batch` fails.
@@ -364,7 +365,11 @@ impl FileSystemWrite for Batch<'_> {
     }
 
     fn set_security(&self, node: NodeId, descriptor: &[u8], apply: ApplySecurity) -> Result<()> {
-        self.0.set_security(node, descriptor, apply)
+        if apply != ApplySecurity::ThisItem {
+            return self.0.set_security(node, descriptor, apply);
+        }
+        let mut v = self.0.lock();
+        v.batched(&self.0.reader, |v| v.do_set_security(node.0, descriptor))
     }
 
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
