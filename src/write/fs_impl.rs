@@ -10,7 +10,6 @@ use std::sync::{Arc, TryLockError};
 
 use super::engine::NtfsWrite;
 use super::ops::{Carry, FIRST_USER, ROOT, What, restriction};
-use super::record::Rec;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, ApplySecurity, DirStream, Extent, FileAttributes, FileSystem,
@@ -86,11 +85,9 @@ impl FileSystemWrite for NtfsWrite {
         // A running operation holds the lock: the answer must not wait for it.
         let (failed, rec) = match self.vol.try_lock() {
             Ok(v) => {
-                let rec = v
-                    .read_raw(n)
-                    .ok()
-                    .and_then(|mut raw| Rec::parse(&mut raw, n).ok())
-                    .map(|r| (r, v.up.clone()));
+                // The whole file: names and a reparse point may be in
+                // extension records.
+                let rec = v.load_file(n).ok().map(|l| (l.rec, v.up.clone()));
                 (v.failed, rec)
             }
             Err(TryLockError::Poisoned(p)) => (p.into_inner().failed, None),
@@ -104,7 +101,11 @@ impl FileSystemWrite for NtfsWrite {
             if n < FIRST_USER && n != ROOT {
                 return WriteSupport::none("This is a system file of the volume");
             }
-            return WriteSupport::all();
+            return WriteSupport {
+                links: Allowed::Yes,
+                streams: Allowed::Yes,
+                ..WriteSupport::all()
+            };
         };
         let dir = rec.flags & super::super::record::IS_DIR != 0;
         let with = |what: What| restriction(&rec, what, &up).map_or(Allowed::Yes, no);
@@ -121,6 +122,14 @@ impl FileSystemWrite for NtfsWrite {
             } else {
                 with(What::Overwrite)
             },
+            // The top folder stands for the volume: files on it can have
+            // several names, so a caller removes them by name.
+            links: if n == ROOT {
+                Allowed::Yes
+            } else {
+                with(What::Link)
+            },
+            streams: with(What::Streams),
             security: crate::security::write::security_refusal(&rec, n).map_or(Allowed::Yes, no),
             ..WriteSupport::all()
         }

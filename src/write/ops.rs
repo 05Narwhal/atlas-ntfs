@@ -96,8 +96,8 @@ fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
     }
 }
 
-/// Why this item may not be changed that way, or `None` (design §3 per item,
-/// and what lane N4 still owns).
+/// Why this item may not be changed that way, or `None` (design §3, per
+/// item).
 pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static str> {
     let dir = rec.flags & IS_DIR != 0;
     if rec.number < FIRST_USER
@@ -125,17 +125,23 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
     if encrypted && matches!(what, What::Overwrite | What::Streams) {
         return Some("This file is encrypted (EFS): its content cannot be changed");
     }
-    // A reparse point may be renamed and removed; its content lives where it
-    // points, and the writer changes nothing else of it.
+    // A reparse point may be renamed, removed and given more names. What it
+    // holds lives elsewhere (deduplication, compression, cloud files), so
+    // only symbolic links and junctions take named streams.
     if has(attr::REPARSE_POINT) {
+        let link = links::reparse_tag(rec).is_some_and(crate::reparse::is_link);
         match what {
-            What::Rename | What::Remove => {}
+            What::Rename | What::Remove | What::Link => {}
+            What::Streams if link => {}
+            What::Streams => {
+                return Some("This item's content is kept elsewhere: streams cannot be changed");
+            }
             What::Create => {
                 return Some("This is a link or reparse point: nothing can be made in it");
             }
             What::Overwrite => return Some("A link or reparse point has no content to replace"),
-            What::Attributes | What::Link | What::Streams => {
-                return Some("This is a reparse point: not supported yet");
+            What::Attributes => {
+                return Some("This is a reparse point: its attributes are not changed yet");
             }
         }
     }

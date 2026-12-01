@@ -256,6 +256,11 @@ fn links_are_refused_where_ntfs_has_none() {
     assert!(fs.remove_name(root, "").is_err());
     assert!(fs.remove_name(root, &"x".repeat(300)).is_err());
     assert!(fs.remove_name(root, "$Extend").is_err());
+    assert!(!fs.write_support(d).links.is_yes());
+    assert!(fs.write_support(file).links.is_yes());
+    assert!(fs.write_support(root).links.is_yes());
+    assert!(!fs.write_support(NodeId(6)).links.is_yes());
+    assert!(!fs.write_support(NodeId(6)).streams.is_yes());
     assert_eq!(t.snapshot(), before, "a refusal writes nothing");
 }
 
@@ -972,15 +977,23 @@ fn other_reparse_points_and_object_ids_move_and_go() {
         give_reparse(&fs, file, WOF, outside);
         let tracked = put(&fs, root, "tracked", b"t");
         give_object_id(&fs, tracked, [7; 16]);
-        // Content, streams, links and attributes stay refused.
+        // Content, streams and attributes stay refused; another name is only
+        // a name.
         assert!(
             fs.overwrite(file, &mut &b"n"[..], 1, &NewTimes::default(), &mut go)
                 .is_err()
         );
         assert!(write_stream(&fs, file, "s", b"v").is_err());
-        assert!(fs.link(file, d, "second").is_err());
+        assert!(
+            fs.set_attributes(file, atlas_fs_core::fs::FileAttributes(2))
+                .is_err()
+        );
         let s = fs.write_support(file);
-        assert!(s.rename.is_yes() && s.remove.is_yes() && !s.overwrite.is_yes());
+        assert!(s.rename.is_yes() && s.remove.is_yes() && s.links.is_yes());
+        assert!(!s.overwrite.is_yes() && !s.streams.is_yes());
+        fs.link(file, d, "second").unwrap();
+        assert_eq!(listed_reparse(&fs, d, "second"), WOF);
+        fs.remove_name(d, "second").unwrap();
         fs.rename(file, d, "wof-moved").unwrap();
         fs.rename(tracked, d, "tracked-moved").unwrap();
         assert_eq!(view_entries(&fs, "$R"), [(WOF, file.0)]);
@@ -1178,6 +1191,87 @@ fn a_cut_during_a_move_or_removal_of_a_link_never_leaves_damage() {
             &linked(),
             setup,
             |fs| fs.remove(find(fs, item).unwrap()).is_ok(),
+            |_, _| {},
+        );
+    }
+}
+
+/// The reparse tag the folder's entry of `name` carries.
+fn listed_reparse(fs: &NtfsWrite, dir: NodeId, name: &str) -> u32 {
+    let mut v = fs.lock();
+    let mut tag = 0;
+    v.transact(&fs.reader, |v| {
+        let key = super::ops::name_key(&name.encode_utf16().collect::<Vec<_>>());
+        let e = v.dir(dir.0)?.w.get(&key)?.expect("the entry");
+        tag = NameValue::parse(&e.key)?.reparse_tag;
+        Ok(())
+    })
+    .unwrap();
+    tag
+}
+
+#[test]
+fn links_to_paths_take_names_and_streams() {
+    let f = linked();
+    let (fs, t) = mounted(&f);
+    let root = fs.root();
+    let d = dir(&fs, root, "d");
+    let s = make_link(&fs, root, "s", "d\\x", FILE_LINK).unwrap();
+    let j = make_link(&fs, root, "j", "C:\\data", LinkKind::Junction).unwrap();
+    let support = fs.write_support(s);
+    assert!(support.links.is_yes() && support.streams.is_yes());
+    assert!(support.rename.is_yes() && !support.overwrite.is_yes());
+    let support = fs.write_support(j);
+    assert!(support.streams.is_yes() && !support.links.is_yes() && !support.create.is_yes());
+    let support = fs.write_support(root);
+    assert!(support.links.is_yes() && !support.streams.is_yes());
+    assert!(!fs.write_support(d).links.is_yes());
+    assert!(fs.write_support(d).streams.is_yes());
+    // A second name of a symbolic link is the same link.
+    fs.link(s, d, "s-again").unwrap();
+    assert_eq!(listed_kind(&fs, d, "s-again"), NodeKind::Symlink);
+    write_stream(&fs, s, "on-a-link", b"v").unwrap();
+    write_stream(&fs, j, "on-a-junction", &bytes(3000, 1)).unwrap();
+    assert_eq!(fs.metadata(j).unwrap().link_target.unwrap(), "C:\\data");
+    assert!(fs.link(j, d, "j-again").is_err());
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+    // One name goes: the `$R` entry stays until the last.
+    fs.remove_name(root, "s").unwrap();
+    assert_eq!(view_entries(&fs, "$R").len(), 2);
+    fs.remove_name(d, "s-again").unwrap();
+    assert_eq!(view_entries(&fs, "$R"), [(0xA000_0003, j.0)]);
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+}
+
+#[test]
+fn a_cut_during_a_name_or_stream_of_a_link_never_leaves_damage() {
+    let setup = |fs: &NtfsWrite| {
+        dir(fs, fs.root(), "d");
+        make_link(fs, fs.root(), "s", "d\\x", FILE_LINK).unwrap();
+        make_link(fs, fs.root(), "j", "C:\\data", LinkKind::Junction).unwrap();
+        let wof = put(fs, fs.root(), "wof", &payload());
+        give_reparse(fs, wof, WOF, true);
+        let tracked = put(fs, fs.root(), "tracked", &payload());
+        give_object_id(fs, tracked, [5; 16]);
+    };
+    for item in ["s", "wof", "tracked"] {
+        cuts(
+            &linked(),
+            setup,
+            |fs| {
+                let d = find(fs, "d").unwrap();
+                fs.link(find(fs, item).unwrap(), d, "second").is_ok()
+            },
+            |_, _| {},
+        );
+    }
+    for item in ["s", "j", "tracked"] {
+        cuts(
+            &linked(),
+            setup,
+            |fs| write_stream(fs, find(fs, item).unwrap(), "s", &bytes(3000, 2)).is_ok(),
             |_, _| {},
         );
     }

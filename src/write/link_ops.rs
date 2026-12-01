@@ -63,7 +63,7 @@ impl Vol {
         let now = self.now();
         // The record changed: its change date, which the new name carries.
         ops::touch_with(&mut rec, now, None);
-        let value = ops::current_name(
+        let mut value = ops::current_name(
             &rec,
             &NameValue {
                 parent: pref,
@@ -72,6 +72,10 @@ impl Vol {
                 ..main
             },
         );
+        if let Some(tag) = self.reparse_tag_of(&rec)? {
+            value.attrs |= crate::attr::ATTR_REPARSE;
+            value.reparse_tag = tag;
+        }
         // Past 1,024 names this is `NoSpace`.
         links::add_link(&mut rec, &value)?;
         self.txn.mutating = true;
