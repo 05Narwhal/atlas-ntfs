@@ -7,7 +7,8 @@
 //! script (three bytes per step: an operation and two operands), then the
 //! volume image. The volume is mounted for writing in memory; when it mounts,
 //! the script runs on it (create, folder, remove, rename, overwrite,
-//! attributes), then `close`, a read mount and the checker. Errors are fine;
+//! attributes, hard link, remove a name, write and remove a stream, symbolic
+//! link or junction), then `close`, a read mount and the checker. Errors are fine;
 //! a panic or a hang is the bug. The seeds are valid volumes with a journal,
 //! with quota tracking and plain, so the run starts on the paths that write
 //! `$UsnJrnl` and `$Quota`.
@@ -17,7 +18,9 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use atlas_fs_core::fs::{FileAttributes, FileSystem, FileSystemWrite, NewTimes, NodeId};
+use atlas_fs_core::fs::{
+    FileAttributes, FileSystem, FileSystemWrite, LinkKind, NewTimes, NodeId,
+};
 use atlas_fs_core::io::block::MemTarget;
 use atlas_ntfs as ntfs;
 use libfuzzer_sys::fuzz_target;
@@ -45,7 +48,7 @@ fuzz_target!(|data: &[u8]| {
     let mut ids: Vec<NodeId> = vec![fs.root()];
     let times = NewTimes::default();
     for step in script.chunks_exact(3).take(MAX_STEPS) {
-        let (op, a, b) = (step[0] % 6, usize::from(step[1]), step[2]);
+        let (op, a, b) = (step[0] % 11, usize::from(step[1]), step[2]);
         let pick = |i: usize| ids.get(i % ids.len()).copied().unwrap_or(NodeId(5));
         let bytes = vec![b; usize::from(b) * 37 % 3000];
         match op {
@@ -78,8 +81,37 @@ fuzz_target!(|data: &[u8]| {
             4 => {
                 let _ = fs.overwrite(pick(a), &mut &bytes[..], bytes.len() as u64, &times, &mut go);
             }
-            _ => {
+            5 => {
                 let _ = fs.set_attributes(pick(a), FileAttributes(u32::from(b)));
+            }
+            6 => {
+                let _ = fs.link(pick(a), pick(usize::from(b)), &format!("l{b}"));
+            }
+            7 => {
+                let prefix = ["f", "l", "k", "r"][a % 4];
+                let _ = fs.remove_name(pick(a / 4), &format!("{prefix}{b}"));
+            }
+            8 => {
+                let _ = fs.write_xattr(
+                    pick(a),
+                    &format!("s{}", b % 4),
+                    &mut &bytes[..],
+                    bytes.len() as u64,
+                    &mut go,
+                );
+            }
+            9 => {
+                let _ = fs.remove_xattr(pick(a), &format!("s{}", b % 4));
+            }
+            _ => {
+                let kind = match b % 3 {
+                    0 => LinkKind::Junction,
+                    n => LinkKind::Symlink { directory: n == 1 },
+                };
+                let target = format!("C:\\{}", "t".repeat(usize::from(b)));
+                if let Ok(id) = fs.create_link(pick(a), &format!("k{b}"), &target, kind, &times) {
+                    ids.push(id);
+                }
             }
         }
     }

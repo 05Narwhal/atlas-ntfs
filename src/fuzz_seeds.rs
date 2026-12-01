@@ -70,7 +70,8 @@ fn mount_seeds_are_valid_and_small() {
 /// bytes a step) and a volume with a journal, with quota tracking, and plain.
 fn write_seeds() -> Vec<(&'static str, Vec<u8>)> {
     use super::write::fixture::Fixture;
-    // create, folder, create in it, rename, overwrite, attributes, remove.
+    // create, folder, create in it, rename, overwrite, attributes, remove;
+    // then a hard link, streams, a link to a path and removals by name.
     let script: Vec<u8> = [
         [0u8, 0, 11],
         [1, 0, 3],
@@ -80,6 +81,12 @@ fn write_seeds() -> Vec<(&'static str, Vec<u8>)> {
         [5, 1, 1],
         [2, 1, 0],
         [0, 0, 200],
+        [6, 3, 0],
+        [8, 3, 90],
+        [8, 3, 201],
+        [10, 0, 5],
+        [7, 1, 0],
+        [9, 3, 2],
     ]
     .concat();
     let mut out = Vec::new();
