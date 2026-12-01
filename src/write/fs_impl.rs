@@ -126,6 +126,29 @@ impl FileSystemWrite for NtfsWrite {
         }
     }
 
+    /// Many new items and renames with one commit per
+    /// [`BATCH_OPS`](super::engine::BATCH_OPS): `create_dir`, `create_file`,
+    /// `create_file_with` and `rename` are staged; any other call commits what
+    /// is staged first. What is staged is not seen by reads until it is
+    /// committed. An operation that fails after it began to change the volume
+    /// (a full volume) drops the whole uncommitted group, and `batch` fails.
+    fn batch(&self, f: &mut dyn FnMut(&dyn FileSystemWrite) -> Result<()>) -> Result<()> {
+        let lost = self.lock().lost;
+        let result = f(&Batch(self));
+        let mut v = self.lock();
+        let end = v.commit_pending(&self.reader);
+        let dropped = v.lost != lost;
+        drop(v);
+        result?;
+        end?;
+        if dropped {
+            return Err(Error::unsupported(
+                "the last changes before a failed operation were not saved",
+            ));
+        }
+        Ok(())
+    }
+
     fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         let mut v = self.lock();
         v.transact(&self.reader, |v| v.do_create_dir(parent.0, name, times))
@@ -179,6 +202,7 @@ impl FileSystemWrite for NtfsWrite {
 
     fn set_attributes(&self, node: NodeId, attributes: FileAttributes) -> Result<()> {
         let mut v = self.lock();
+        v.commit_pending(&self.reader)?;
         // The old data, in case compressing or uncompressing rewrites it
         // (a folder has none).
         let old = self.read().open(node, Stream::Data).ok();
@@ -216,6 +240,7 @@ impl FileSystemWrite for NtfsWrite {
     /// One item at a time: replacing the permissions of everything below a
     /// folder is a walk with progress, which the caller runs.
     fn set_security(&self, node: NodeId, descriptor: &[u8], apply: ApplySecurity) -> Result<()> {
+        self.lock().commit_pending(&self.reader)?;
         if apply == ApplySecurity::ThisItemAndInheritors
             && self.read().metadata(node)?.kind == NodeKind::Directory
         {
@@ -228,10 +253,125 @@ impl FileSystemWrite for NtfsWrite {
     }
 
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
-        self.lock().check_name(parent.0, name)
+        let mut v = self.lock();
+        v.commit_pending(&self.reader)?;
+        v.check_name(parent.0, name)
     }
 
     fn close(&self) -> Result<()> {
-        self.lock().close()
+        self.lock().close(&self.reader)
+    }
+}
+
+/// The writer [`NtfsWrite::batch`] hands to its caller.
+struct Batch<'a>(&'a NtfsWrite);
+
+impl Batch<'_> {
+    fn flush(&self) -> Result<()> {
+        self.0.lock().commit_pending(&self.0.reader)
+    }
+
+    fn create(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        carry: &Carry<'_>,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        let mut v = self.0.lock();
+        v.batched(&self.0.reader, |v| {
+            v.do_create_file(parent.0, name, data, progress, carry)
+        })
+        .map(NodeId)
+    }
+}
+
+impl FileSystemWrite for Batch<'_> {
+    fn write_support(&self, node: NodeId) -> WriteSupport {
+        // A failed commit shows as "failed" in the answer.
+        let _ = self.flush();
+        self.0.write_support(node)
+    }
+
+    fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
+        let mut v = self.0.lock();
+        v.batched(&self.0.reader, |v| v.do_create_dir(parent.0, name, times))
+            .map(NodeId)
+    }
+
+    fn create_file(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        let carry = Carry {
+            len,
+            times,
+            holes: &[],
+            compress: None,
+            attributes: None,
+        };
+        self.create(parent, name, data, &carry, progress)
+    }
+
+    fn create_file_with(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        spec: &NewFile,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        let carry = Carry {
+            len: spec.len,
+            times: &spec.times,
+            holes: &spec.holes,
+            compress: spec.compress,
+            attributes: spec.attributes.map(|a| a.0),
+        };
+        self.create(parent, name, data, &carry, progress)
+    }
+
+    fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
+        let mut v = self.0.lock();
+        v.batched(&self.0.reader, |v| {
+            v.do_rename(node.0, new_parent.0, new_name)
+        })
+    }
+
+    fn overwrite(
+        &self,
+        node: NodeId,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        self.0.overwrite(node, data, len, times, progress)
+    }
+
+    fn remove(&self, node: NodeId) -> Result<()> {
+        self.0.remove(node)
+    }
+
+    fn set_attributes(&self, node: NodeId, attributes: FileAttributes) -> Result<()> {
+        self.0.set_attributes(node, attributes)
+    }
+
+    fn set_security(&self, node: NodeId, descriptor: &[u8], apply: ApplySecurity) -> Result<()> {
+        self.0.set_security(node, descriptor, apply)
+    }
+
+    fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.0.check_name(parent, name)
+    }
+
+    fn close(&self) -> Result<()> {
+        self.0.close()
     }
 }

@@ -54,6 +54,8 @@ const EPOCH_TICKS: i128 = 116_444_736_000_000_000;
 const RESIDENT_BITMAP: usize = 128;
 /// Priorities of the commit's steps (engine.rs).
 const P_NEW: u8 = 5;
+/// The index blocks and bitmap of a folder that is new in this transaction.
+const P_NEW_BLOCKS: u8 = 4;
 pub(crate) const P_MODIFIED: u8 = 20;
 const P_REMOVES: u8 = 30;
 const P_FREED: u8 = 40;
@@ -578,6 +580,7 @@ impl Vol {
     ) -> Result<u64> {
         let long = names::validate(name)?;
         let pref = self.parent_ref(parent)?;
+        self.txn.mutating = true;
         let sec = self.security_for(parent, is_dir)?;
         let plan = self.plan_names(parent, &long)?;
         let (n, seq) = self.alloc_record()?;
@@ -869,9 +872,21 @@ impl Vol {
         // Same folder: the old entries go first, so the new name may differ
         // from the old one only in case.
         if same {
+            // A clash is found before anything is staged (a batch keeps the
+            // staged work of a rename refused here). The item's own names do
+            // not count.
+            let own = old_values.iter().any(|v| {
+                up.compare(v.name.iter().copied(), long.iter().copied())
+                    == std::cmp::Ordering::Equal
+            });
+            if !own {
+                self.name_free(new_parent, &long, new_name)?;
+            }
+            self.txn.mutating = true;
             self.remove_entries(old_parent, &old_values)?;
         } else {
             self.name_free(new_parent, &long, new_name)?;
+            self.txn.mutating = true;
         }
         let plan = self.plan_names(new_parent, &long)?;
         let base = NameValue {
@@ -1174,8 +1189,12 @@ impl Vol {
         d.w.fit_root(limit)?;
         let ch = d.w.finish()?;
         let prio = if d.adds { P_MODIFIED } else { P_REMOVES };
+        // A folder made in this transaction (a batch fills it) has its blocks
+        // on disk before its record: nothing points at either yet.
+        let new_folder = self.txn.files.get(&n).is_some_and(|l| l.prio == P_NEW);
         let block_prio = match (secure, d.adds) {
             (true, _) => P_SECURE_BLOCKS,
+            _ if new_folder => P_NEW_BLOCKS,
             (false, true) => 10,
             (false, false) => P_REMOVES,
         };
@@ -1266,7 +1285,11 @@ impl Vol {
                     *u |= *o;
                 }
                 let bruns = Arc::new(bruns);
-                let union_prio = if secure { 1 } else { 8 };
+                let union_prio = match (secure, new_folder) {
+                    (true, _) => 1,
+                    (false, true) => P_NEW_BLOCKS,
+                    (false, false) => 8,
+                };
                 self.txn
                     .steps
                     .push((union_prio, Step::Runs(bruns.clone(), 0, union)));

@@ -113,7 +113,21 @@ pub(crate) struct Txn {
     pub secure_indexes: Vec<DirIndex>,
     /// This transaction changed what the mount knows about `$Secure`.
     pub secure_touched: bool,
+    /// The running operation has started to change what is staged: if it
+    /// fails now, the staged changes of earlier operations cannot be kept.
+    pub mutating: bool,
 }
+
+/// The staged, uncommitted transaction of a batch: the allocator marks it
+/// began at, and how many operations it holds.
+pub(crate) struct Pending {
+    mc: super::alloc::Mark,
+    mr: super::mft::Mark,
+    ops: usize,
+}
+
+/// A batch commits after this many operations.
+pub(crate) const BATCH_OPS: usize = 1024;
 
 /// The write state of a volume.
 pub(crate) struct Vol {
@@ -151,6 +165,10 @@ pub(crate) struct Vol {
     pub quota_staged: bool,
     /// `$Secure` as read on first use.
     pub secure: Option<crate::security::write::SecureState>,
+    /// `txn` belongs to a batch and is not committed yet.
+    pub pending: Option<Pending>,
+    /// Batched transactions whose operations were dropped or not committed.
+    pub lost: u64,
 }
 
 fn runs_of(body: &RawBody) -> Option<(Vec<Run>, u64)> {
@@ -238,6 +256,8 @@ impl Vol {
             quota_pending: false,
             quota_staged: false,
             secure: None,
+            pending: None,
+            lost: 0,
         })
     }
 
@@ -359,7 +379,8 @@ impl Vol {
     }
 
     /// Flush everything and clear the dirty bit.
-    pub fn close(&mut self) -> Result<()> {
+    pub fn close(&mut self, reader: &RwLock<Ntfs>) -> Result<()> {
+        self.commit_pending(reader)?;
         if self.failed {
             return Err(refuse(FAILED));
         }
@@ -373,20 +394,15 @@ impl Vol {
         Ok(())
     }
 
-    /// Runs `f` as one transaction and commits it.
+    /// Runs `f` as one transaction and commits it. A pending batch is
+    /// committed first.
     pub fn transact<T>(
         &mut self,
         reader: &RwLock<Ntfs>,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        if self.failed {
-            return Err(refuse(FAILED));
-        }
-        self.ensure_free_records(reader)?;
-        self.txn = Txn::default();
-        self.touched = false;
-        self.mft_grew = false;
-        let (mc, mr) = (self.clusters.mark(), self.records.mark());
+        self.commit_pending(reader)?;
+        let (mc, mr) = self.begin(reader)?;
         let value = match f(self) {
             Ok(v) => v,
             Err(e) => {
@@ -394,6 +410,30 @@ impl Vol {
                 return Err(e);
             }
         };
+        self.seal(reader, mc, mr)?;
+        Ok(value)
+    }
+
+    /// Starts an empty transaction, with room in `$MFT` for it.
+    fn begin(&mut self, reader: &RwLock<Ntfs>) -> Result<(super::alloc::Mark, super::mft::Mark)> {
+        if self.failed {
+            return Err(refuse(FAILED));
+        }
+        self.ensure_free_records(reader)?;
+        self.txn = Txn::default();
+        self.touched = false;
+        self.mft_grew = false;
+        Ok((self.clusters.mark(), self.records.mark()))
+    }
+
+    /// Commits what is staged; on a failure before the first write the
+    /// allocations since the marks are given back.
+    fn seal(
+        &mut self,
+        reader: &RwLock<Ntfs>,
+        mc: super::alloc::Mark,
+        mr: super::mft::Mark,
+    ) -> Result<()> {
         if let Err(e) = self.prepare() {
             self.abandon(mc, mr);
             return Err(e);
@@ -410,7 +450,7 @@ impl Vol {
                 if secured {
                     guard.forget_secure();
                 }
-                Ok(value)
+                Ok(())
             }
             Err(e) => {
                 if self.touched {
@@ -421,6 +461,74 @@ impl Vol {
                 Err(e)
             }
         }
+    }
+
+    /// Runs `f` as one operation of a batch: staged, committed with the
+    /// others. An operation that fails before it changed anything leaves the
+    /// earlier ones staged; one that fails later drops them all (`lost`).
+    pub fn batched<T>(
+        &mut self,
+        reader: &RwLock<Ntfs>,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        // `$MFT` grows only between commits, so room is made by committing.
+        if self.pending.is_some() && !self.records.has_free_n(super::grow::FREE_RECORDS_WANTED)? {
+            self.commit_pending(reader)?;
+        }
+        if self.pending.is_none() {
+            let (mc, mr) = self.begin(reader)?;
+            self.pending = Some(Pending { mc, mr, ops: 0 });
+        }
+        let (mc, mr) = (self.clusters.mark(), self.records.mark());
+        let files: Vec<u64> = self.txn.files.keys().copied().collect();
+        let dirs: Vec<u64> = self.txn.dirs.keys().copied().collect();
+        let (events, freed) = (self.txn.usn.len(), self.txn.free_runs.len());
+        self.txn.mutating = false;
+        match f(self) {
+            Ok(value) => {
+                let full = self.pending.as_mut().is_some_and(|p| {
+                    p.ops = p.ops.saturating_add(1);
+                    p.ops >= BATCH_OPS
+                });
+                if full {
+                    self.commit_pending(reader)?;
+                }
+                Ok(value)
+            }
+            Err(e) => {
+                if self.txn.mutating {
+                    if let Some(p) = self.pending.take() {
+                        self.abandon(p.mc, p.mr);
+                        self.lost = self.lost.saturating_add(1);
+                    }
+                } else {
+                    // Only reads and new clusters: undo just this operation.
+                    let _ = self.clusters.rollback(mc);
+                    let _ = self.records.rollback(mr);
+                    self.txn.files.retain(|n, _| files.binary_search(n).is_ok());
+                    self.txn.dirs.retain(|n, _| dirs.binary_search(n).is_ok());
+                    self.txn.usn.truncate(events);
+                    self.txn.free_runs.truncate(freed);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Commits the batch's staged operations, if any.
+    pub fn commit_pending(&mut self, reader: &RwLock<Ntfs>) -> Result<()> {
+        let Some(p) = self.pending.take() else {
+            return Ok(());
+        };
+        let result = if self.failed {
+            Err(refuse(FAILED))
+        } else {
+            self.seal(reader, p.mc, p.mr)
+        };
+        if result.is_err() {
+            self.lost = self.lost.saturating_add(1);
+        }
+        result
     }
 
     fn abandon(&mut self, mc: super::alloc::Mark, mr: super::mft::Mark) {
