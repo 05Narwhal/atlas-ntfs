@@ -47,6 +47,8 @@ pub const RESIDENT_SLACK: usize = 64;
 pub const LIST_RESIDENT_MAX: usize = 1024;
 /// Largest attribute id; the next id never wraps.
 const MAX_ID: u16 = 0xFFFE;
+/// [`place`] numbers the attributes anew once the next id passes this.
+const RENUMBER_ABOVE: u16 = 0x4000;
 
 /// Rounds up to a multiple of 8.
 pub fn align8(n: usize) -> usize {
@@ -808,6 +810,16 @@ pub fn place(mut base: Rec, ctx: &mut Placement<'_>) -> Result<Placed> {
     let size = ctx.record_size;
     // Any list a previous layout left is rebuilt from scratch.
     base.attrs.retain(|a| a.ty != attr::ATTRIBUTE_LIST);
+    // A file in several records gets higher ids each time it is merged and
+    // placed again: number the attributes anew long before they run out.
+    if base.next_id > RENUMBER_ABOVE {
+        let mut next = 0u16;
+        for a in &mut base.attrs {
+            a.id = next;
+            next = next.saturating_add(1);
+        }
+        base.next_id = next;
+    }
     base.sort(ctx.upcase);
     if base.fits(size)? {
         return Ok(Placed {
@@ -876,10 +888,33 @@ fn place_moving(base: &Rec, pin: Option<u32>, ctx: &mut Placement<'_>) -> Result
         })
     };
     order.sort_by_key(|i| std::cmp::Reverse(weight(i)));
-    for moved in 1..=order.len() {
-        let chosen: Vec<usize> = order.iter().take(moved).copied().collect();
-        if let Some(p) = plan(base, &chosen, ctx)? {
-            return build(base, p, ctx).map(Some);
+    let len_of = |i: usize| base.attrs.get(i).map_or(Ok(0), Attr::encoded_len);
+    // What the base holds at least: its header, end marker and a list.
+    let fixed = first_attr_offset(ctx.record_size)
+        .saturating_add(8)
+        .saturating_add(RES_HEADER);
+    let mut stays = 0usize;
+    for i in 0..base.attrs.len() {
+        stays = stays.saturating_add(len_of(i)?);
+    }
+    // A list under 1 KiB stays resident; one that is too big for the base
+    // record all the same moves out in the second round.
+    let all = stays;
+    for list_outside in [false, true] {
+        let mut stays = all;
+        for moved in 1..=order.len() {
+            if let Some(&i) = order.get(moved.saturating_sub(1)) {
+                stays = stays.saturating_sub(len_of(i)?);
+            }
+            // A trial that cannot fit is not planned (a file with 1,000
+            // names would plan 1,000 times).
+            if fixed.saturating_add(stays) > ctx.record_size {
+                continue;
+            }
+            let chosen: Vec<usize> = order.iter().take(moved).copied().collect();
+            if let Some(p) = plan(base, &chosen, ctx, list_outside)? {
+                return build(base, p, ctx).map(Some);
+            }
         }
     }
     Ok(None)
@@ -969,11 +1004,18 @@ struct Plan {
     keep: Vec<usize>,
     groups: Vec<Vec<Attr>>,
     list_len: usize,
+    /// The list's bytes go into clusters.
+    list_outside: bool,
 }
 
 /// One trial: `chosen` attribute indexes move to extension records. Nothing
 /// is allocated; `None` means the base record would still overflow.
-fn plan(base: &Rec, chosen: &[usize], ctx: &Placement<'_>) -> Result<Option<Plan>> {
+fn plan(
+    base: &Rec,
+    chosen: &[usize],
+    ctx: &Placement<'_>,
+    list_outside: bool,
+) -> Result<Option<Plan>> {
     let size = ctx.record_size;
     let room = ext_room(size);
     let mut groups: Vec<Vec<Attr>> = Vec::new();
@@ -1033,7 +1075,8 @@ fn plan(base: &Rec, chosen: &[usize], ctx: &Placement<'_>) -> Result<Option<Plan
             list_len = list_len.saturating_add(entry_of(a, 0).len());
         }
     }
-    let list_attr_len = if list_len <= LIST_RESIDENT_MAX {
+    let list_outside = list_outside || list_len > LIST_RESIDENT_MAX;
+    let list_attr_len = if !list_outside {
         align8(align8(RES_HEADER).saturating_add(list_len))
     } else {
         // A non-resident header and up to three runs of mapping pairs.
@@ -1051,6 +1094,7 @@ fn plan(base: &Rec, chosen: &[usize], ctx: &Placement<'_>) -> Result<Option<Plan
         keep,
         groups,
         list_len,
+        list_outside,
     }))
 }
 
@@ -1098,7 +1142,7 @@ fn build(base: &Rec, plan: Plan, ctx: &mut Placement<'_>) -> Result<Placed> {
     });
     let list_bytes = encode_list(&entries);
     debug_assert_eq!(list_bytes.len(), plan.list_len);
-    let (list_attr, list_data) = if list_bytes.len() <= LIST_RESIDENT_MAX {
+    let (list_attr, list_data) = if !plan.list_outside {
         (
             Attr {
                 ty: attr::ATTRIBUTE_LIST,

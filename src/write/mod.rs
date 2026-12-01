@@ -17,6 +17,7 @@ pub mod engine;
 mod fs_impl;
 mod grow;
 pub mod index;
+mod link_ops;
 pub mod links;
 pub mod logfile;
 pub mod lznt1;
@@ -43,6 +44,8 @@ pub(crate) mod fixture;
 mod index_tests;
 #[cfg(test)]
 mod measure_tests;
+#[cfg(test)]
+mod n4_tests;
 #[cfg(test)]
 mod n7_tests;
 #[cfg(test)]

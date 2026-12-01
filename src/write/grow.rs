@@ -41,9 +41,48 @@ fn runs_of(recs: &[Rec], ty: u32) -> Vec<Run> {
 impl Vol {
     /// Grows `$MFT` when fewer than [`FREE_RECORDS_WANTED`] records are free.
     pub(crate) fn ensure_free_records(&mut self, reader: &RwLock<Ntfs>) -> Result<()> {
-        if self.records.has_free_n(FREE_RECORDS_WANTED)? {
+        self.ensure_free_records_n(reader, FREE_RECORDS_WANTED)
+    }
+
+    /// Grows `$MFT` until `wanted` records are free.
+    fn ensure_free_records_n(&mut self, reader: &RwLock<Ntfs>, wanted: u64) -> Result<()> {
+        // One growth adds 64 records, and a file has at most
+        // [`crate::MAX_EXT_RECORDS`] extension records.
+        for _ in 0..=(crate::MAX_EXT_RECORDS / 32) {
+            if self.records.has_free_n(wanted)? {
+                return Ok(());
+            }
+            self.grow_mft(reader)?;
+        }
+        Err(refuse("the MFT could not grow enough"))
+    }
+
+    /// Makes room for rewriting file `n`: its extension records are written
+    /// into fresh records each time (`Vol::place_files`), so a file with an
+    /// attribute list needs as many free records as it has now, and some.
+    pub(crate) fn room_for(&mut self, reader: &RwLock<Ntfs>, n: u64) -> Result<()> {
+        self.commit_pending(reader)?;
+        if self.failed {
             return Ok(());
         }
+        // A record that cannot be read is the operation's own error.
+        let Ok(mut raw) = self.read_raw(n) else {
+            return Ok(());
+        };
+        let Ok(base) = Rec::parse(&mut raw, n) else {
+            return Ok(());
+        };
+        if !base.attrs.iter().any(|a| a.ty == attr::ATTRIBUTE_LIST) {
+            return Ok(());
+        }
+        let Ok(l) = self.load_file(n) else {
+            return Ok(());
+        };
+        let have = u64::try_from(l.exts.len()).unwrap_or(0);
+        self.ensure_free_records_n(reader, have.saturating_add(FREE_RECORDS_WANTED))
+    }
+
+    fn grow_mft(&mut self, reader: &RwLock<Ntfs>) -> Result<()> {
         let l = self.load_file(0)?;
         let target = self.target.clone();
         let mruns = self.mft_runs.clone();

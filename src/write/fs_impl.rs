@@ -203,7 +203,7 @@ impl FileSystemWrite for NtfsWrite {
 
     fn set_attributes(&self, node: NodeId, attributes: FileAttributes) -> Result<()> {
         let mut v = self.lock();
-        v.commit_pending(&self.reader)?;
+        v.room_for(&self.reader, node.0)?;
         // The old data, in case compressing or uncompressing rewrites it
         // (a folder has none).
         let old = self.read().open(node, Stream::Data).ok();
@@ -221,6 +221,7 @@ impl FileSystemWrite for NtfsWrite {
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<()> {
         let mut v = self.lock();
+        v.room_for(&self.reader, node.0)?;
         v.transact(&self.reader, |v| {
             v.do_overwrite(node.0, data, len, times, progress)
         })
@@ -228,9 +229,28 @@ impl FileSystemWrite for NtfsWrite {
 
     fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
         let mut v = self.lock();
+        v.room_for(&self.reader, node.0)?;
         v.transact(&self.reader, |v| {
             v.do_rename(node.0, new_parent.0, new_name)
         })
+    }
+
+    fn link(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
+        let mut v = self.lock();
+        v.room_for(&self.reader, node.0)?;
+        v.transact(&self.reader, |v| v.do_link(node.0, new_parent.0, name))
+    }
+
+    fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.lock().commit_pending(&self.reader)?;
+        // The item the name is of, for the room its record needs (a missing
+        // name is the operation's own error).
+        let node = self.read().lookup(parent, name).ok().flatten();
+        let mut v = self.lock();
+        if let Some(node) = node {
+            v.room_for(&self.reader, node.0)?;
+        }
+        v.transact(&self.reader, |v| v.do_remove_name(parent.0, name))
     }
 
     fn remove(&self, node: NodeId) -> Result<()> {
@@ -240,6 +260,7 @@ impl FileSystemWrite for NtfsWrite {
 
     fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {
         let mut v = self.lock();
+        v.room_for(&self.reader, node.0)?;
         v.transact(&self.reader, |v| v.do_set_times(node.0, times))
     }
 
@@ -255,6 +276,7 @@ impl FileSystemWrite for NtfsWrite {
             ));
         }
         let mut v = self.lock();
+        v.room_for(&self.reader, node.0)?;
         v.transact(&self.reader, |v| v.do_set_security(node.0, descriptor))
     }
 

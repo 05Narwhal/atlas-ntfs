@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::attr;
+use crate::le::other;
 use crate::mount;
 use crate::record::{IN_USE, IS_DIR, REF_MASK};
 use crate::security::SECURE_RECORD;
@@ -22,7 +23,7 @@ use crate::write::names::NameValue;
 use crate::write::ops::{open_index, open_index_within, secure_root_limit};
 use crate::write::record::{self, Rec, Value};
 use crate::write::stream;
-use atlas_fs_core::error::Result;
+use atlas_fs_core::error::{Location, Result};
 use atlas_fs_core::io::block::BlockSource;
 
 /// Problems kept in a report.
@@ -114,16 +115,19 @@ fn raw_record(mft: &dyn BlockSource, rs: usize, n: u64) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// File `n` with its extension records merged, and the clusters of its
+/// attribute list (which the merged record no longer holds).
 fn load(
     mft: &dyn BlockSource,
     source: &dyn BlockSource,
     rs: usize,
     cs: u64,
     n: u64,
-) -> Result<Rec> {
+) -> Result<(Rec, Vec<(u64, u64)>)> {
     let mut raw = raw_record(mft, rs, n)?;
     let base = Rec::parse(&mut raw, n)?;
     let mut exts = Vec::new();
+    let mut list_runs = Vec::new();
     if let Some(la) = base.attrs.iter().find(|a| a.ty == attr::ATTRIBUTE_LIST) {
         let list = match &la.value {
             Value::Resident { data, .. } => data.clone(),
@@ -131,6 +135,7 @@ fn load(
                 let len = usize::try_from(nr.real).unwrap_or(0).min(16 << 20);
                 let mut buf = vec![0u8; len];
                 stream::read(source, &nr.runs, cs, 0, &mut buf)?;
+                list_runs.extend(nr.runs.iter().filter_map(|x| x.lcn.map(|l| (l, x.len))));
                 buf
             }
         };
@@ -139,11 +144,19 @@ fn load(
             let m = e.file_ref & REF_MASK;
             if m != n && seen.insert(m) {
                 let mut raw = raw_record(mft, rs, m)?;
-                exts.push(Rec::parse(&mut raw, m)?);
+                let ext = Rec::parse(&mut raw, m)?;
+                if ext.flags & IN_USE == 0 || ext.base & REF_MASK != n {
+                    return Err(other(
+                        "NTFS check",
+                        Location::Object(m),
+                        "a listed extension record does not belong to the file",
+                    ));
+                }
+                exts.push(ext);
             }
         }
     }
-    record::flatten(base, exts)
+    Ok((record::flatten(base, exts)?, list_runs))
 }
 
 /// `$Secure` (design §10.1): both `$SDS` copies, `$SII` and `$SDH` against
@@ -282,8 +295,11 @@ fn check_inner(
             continue;
         }
         match load(&*mft, &*source, rs, cs, n) {
-            Ok(rec) => {
+            Ok((rec, list_runs)) => {
                 let mut runs = Vec::new();
+                if !list_runs.is_empty() {
+                    runs.push((attr::ATTRIBUTE_LIST, list_runs));
+                }
                 for a in &rec.attrs {
                     if let Value::NonResident(nr) = &a.value {
                         runs.push((
@@ -318,16 +334,6 @@ fn check_inner(
         for (_, runs) in &f.runs {
             for (lcn, len) in runs {
                 note(r, *n, *lcn, *len);
-            }
-        }
-        // A non-resident attribute list is in clusters too.
-        if let Some(a) = f.rec.attrs.iter().find(|a| a.ty == attr::ATTRIBUTE_LIST)
-            && let Value::NonResident(nr) = &a.value
-        {
-            for x in &nr.runs {
-                if let Some(l) = x.lcn {
-                    note(r, *n, l, x.len);
-                }
             }
         }
     }
@@ -499,6 +505,7 @@ fn check_inner(
     // The data attributes: sizes, units, and the flags the names repeat.
     for (n, f) in &files {
         check_data(r, *n, &f.rec, cs);
+        check_twice(r, *n, &f.rec, &fs.upcase);
     }
     // The volume: flags, log, mirror, backup boot sector.
     if let Err(e) = crate::write::volume::mirror_matches(&fs) {
@@ -538,6 +545,28 @@ fn check_inner(
         );
     }
     Ok(())
+}
+
+/// One attribute of a type and name (names folded), `$FILE_NAME` aside: a
+/// stream that is there twice is two files' worth of data under one name.
+fn check_twice(r: &mut CheckReport, n: u64, rec: &Rec, up: &crate::upcase::Upcase) {
+    let mut seen: BTreeSet<(u32, Vec<u16>)> = BTreeSet::new();
+    for a in &rec.attrs {
+        let starts = match &a.value {
+            Value::Resident { .. } => true,
+            Value::NonResident(nr) => nr.start_vcn == 0,
+        };
+        if a.ty == attr::FILE_NAME || !starts {
+            continue;
+        }
+        let name = a.name.iter().map(|&u| up.fold(u)).collect();
+        if !seen.insert((a.ty, name)) {
+            r.add(
+                Kind::Corrupt,
+                format!("record {n} has attribute {:#x} of one name twice", a.ty),
+            );
+        }
+    }
 }
 
 /// The compressed and sparse invariants of one record's attributes (design

@@ -8,7 +8,7 @@
 //!
 //! Everything here works on memory (`Txn`); [`Vol::transact`] commits it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -39,6 +39,8 @@ const STRUCTURE: &str = "NTFS write";
 pub(crate) const ROOT: u64 = 5;
 /// The first record a user file may live in.
 pub(crate) const FIRST_USER: u64 = 24;
+/// `$Extend`'s record.
+const EXTEND: u64 = 11;
 /// `FILE_ATTRIBUTE_ARCHIVE`.
 const ARCHIVE: u32 = 0x20;
 /// The attribute bits `set_attributes` and a copy may choose: read-only,
@@ -75,6 +77,8 @@ pub(crate) enum What {
     Remove,
     Overwrite,
     Attributes,
+    /// One more name for it (`link`).
+    Link,
 }
 
 fn le32(b: &[u8], at: usize) -> Option<u32> {
@@ -124,8 +128,13 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
     if matches!(what, What::Rename | What::Remove) && has(0x40) {
         return Some("This file has an object id: not supported yet");
     }
-    if matches!(what, What::Rename | What::Remove) && links::link_count(rec).is_ok_and(|c| c > 1) {
-        return Some("This file has several names: not supported yet");
+    // `rename` is given the item, not the name to change: with several names
+    // there is no telling which. (`remove_name` takes the name.)
+    if matches!(what, What::Rename) && links::name_count(rec).map_or(true, |c| c > 1) {
+        return Some("This file has several names (hard links): which one to rename is not known");
+    }
+    if dir && matches!(what, What::Link) {
+        return Some("NTFS has no hard links to folders");
     }
     if dir && matches!(what, What::Overwrite) {
         return Some("Folders have no data to overwrite");
@@ -140,6 +149,11 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
     };
     if let Ok(names) = links::names_of(rec) {
         for (_, n) in &names {
+            // `$Extend`'s files (the journal, the reparse and object id
+            // indexes) have records above 23.
+            if n.parent & REF_MASK == EXTEND {
+                return Some("This is a system file of the volume");
+            }
             if n.parent & REF_MASK == ROOT
                 && guarded.iter().any(|s| {
                     up.compare(n.name.iter().copied(), s.encode_utf16())
@@ -237,7 +251,7 @@ fn touch(rec: &mut Rec, now: u64, modified: Option<u64>) {
 }
 
 /// As [`touch`], but `None` leaves the modification time alone.
-fn touch_with(rec: &mut Rec, now: u64, modified: Option<u64>) {
+pub(crate) fn touch_with(rec: &mut Rec, now: u64, modified: Option<u64>) {
     for a in &mut rec.attrs {
         if a.ty == attr::STANDARD_INFORMATION
             && let Value::Resident { data, .. } = &mut a.value
@@ -289,6 +303,40 @@ pub(crate) struct Carry<'a> {
     pub compress: Option<bool>,
     /// Windows attribute bits to keep (only [`SETTABLE`] are used).
     pub attributes: Option<u32>,
+}
+
+/// `template` with what `rec` is now: the dates and attributes of
+/// `$STANDARD_INFORMATION`, the sizes of the unnamed data and the reparse
+/// tag. A name Windows wrote may carry what the file was when the name was
+/// made (measured: sizes and the reparse tag stay old in the record), and the
+/// folder's entry is what a listing shows.
+pub(crate) fn current_name(rec: &Rec, template: &NameValue) -> NameValue {
+    let mut v = template.clone();
+    let dir = rec.flags & IS_DIR != 0;
+    if let Some(Value::Resident { data, .. }) =
+        rec.find(attr::STANDARD_INFORMATION, &[]).map(|a| &a.value)
+    {
+        for (i, t) in v.times.iter_mut().enumerate() {
+            let at = i.saturating_mul(8);
+            if let Some(b) = data.get(at..at.saturating_add(8))
+                && let Ok(b) = <[u8; 8]>::try_from(b)
+            {
+                *t = u64::from_le_bytes(b);
+            }
+        }
+        if let Some(a) = le32(data, 0x20) {
+            v.attrs = a | if dir { attr::ATTR_DIRECTORY_INDEX } else { 0 };
+        }
+    }
+    (v.allocated, v.real) = match merged(rec, attr::DATA, &[]) {
+        Some(n) => (n.compressed.unwrap_or(n.allocated), n.real),
+        None => (0, data_len(rec)),
+    };
+    if let Some(tag) = links::reparse_tag(rec) {
+        v.attrs |= attr::ATTR_REPARSE;
+        v.reparse_tag = tag;
+    }
+    v
 }
 
 /// The attribute bits in the record's `$STANDARD_INFORMATION`.
@@ -459,7 +507,7 @@ impl Vol {
 
     // ---- names ----
 
-    fn plan_names(&mut self, parent: u64, long: &[u16]) -> Result<Plan> {
+    pub(crate) fn plan_names(&mut self, parent: u64, long: &[u16]) -> Result<Plan> {
         let up = self.up.clone();
         let generate = self.dos_names;
         let d = self.dir(parent)?;
@@ -470,7 +518,7 @@ impl Vol {
     }
 
     /// Adds the entries of `values` to folder `parent`.
-    fn insert_names(
+    pub(crate) fn insert_names(
         &mut self,
         parent: u64,
         file_ref: u64,
@@ -492,10 +540,26 @@ impl Vol {
         Ok(())
     }
 
-    fn remove_entries(&mut self, parent: u64, values: &[NameValue]) -> Result<()> {
+    /// Takes the entries of `values`, which are names of file `n`, out of
+    /// folder `parent`. An entry of such a name that names another file is
+    /// damage: nothing is written then.
+    pub(crate) fn remove_entries(
+        &mut self,
+        parent: u64,
+        n: u64,
+        values: &[NameValue],
+    ) -> Result<()> {
         let d = self.dir(parent)?;
         for v in values {
-            d.w.remove(&v.encode())?;
+            let key = v.encode();
+            if d.w.get(&key)?.is_some_and(|e| e.head & REF_MASK != n) {
+                return Err(other(
+                    STRUCTURE,
+                    Location::Object(parent),
+                    "a folder's entry names another file than the file's name says",
+                ));
+            }
+            d.w.remove(&key)?;
         }
         d.removes = true;
         Ok(())
@@ -516,7 +580,7 @@ impl Vol {
 
     /// Checks that `parent` is a folder that may take new items and returns
     /// its reference.
-    fn parent_ref(&mut self, parent: u64) -> Result<u64> {
+    pub(crate) fn parent_ref(&mut self, parent: u64) -> Result<u64> {
         let up = self.up.clone();
         let l = self.file(parent)?;
         if l.rec.flags & IS_DIR == 0 {
@@ -618,7 +682,7 @@ impl Vol {
         for v in &values {
             rec.add(links::file_name_attr(v))?;
         }
-        rec.links = 1;
+        rec.links = u16::try_from(values.len()).unwrap_or(u16::MAX);
         if is_dir {
             let root = self.empty_root(n, &rec)?;
             // A folder that is compressed says so on its index too (measured).
@@ -734,7 +798,7 @@ impl Vol {
         self.new_item(parent, name, false, times, Some(stored), bits)
     }
 
-    fn name_free(&mut self, parent: u64, long: &[u16], shown: &str) -> Result<()> {
+    pub(crate) fn name_free(&mut self, parent: u64, long: &[u16], shown: &str) -> Result<()> {
         let d = self.dir(parent)?;
         if d.w.find_folded(&name_key(long))?.is_some() {
             return Err(Error::AlreadyExists {
@@ -782,12 +846,17 @@ impl Vol {
             return Err(refuse(why));
         }
         let names = links::names_of(&rec)?;
+        // Which of several names the caller means is not known: `remove_name`.
+        if links::name_count(&rec)? > 1 {
+            return Err(refuse(
+                "This file has several names (hard links): remove it by one of its names",
+            ));
+        }
         let main = names
             .iter()
             .find(|(_, v)| v.namespace != dos::DOS)
             .map(|(_, v)| v.clone())
             .ok_or_else(|| other(STRUCTURE, Location::Object(n), "file has no name"))?;
-        let parent = main.parent & REF_MASK;
         if rec.flags & IS_DIR != 0 && !self.dir(n)?.w.entries(1)?.is_empty() {
             return Err(Error::NotEmpty);
         }
@@ -799,10 +868,15 @@ impl Vol {
             name: main.name.clone(),
             bit: reason::FILE_DELETE,
         });
-        let values: Vec<NameValue> = names.into_iter().map(|(_, v)| v).collect();
-        self.remove_entries(parent, &values)?;
+        let mut by_parent: BTreeMap<u64, Vec<NameValue>> = BTreeMap::new();
+        for (_, v) in names {
+            by_parent.entry(v.parent & REF_MASK).or_default().push(v);
+        }
         let now = self.now();
-        touch(&mut self.file(parent)?.rec, now, None);
+        for (parent, values) in by_parent {
+            self.remove_entries(parent, n, &values)?;
+            touch(&mut self.file(parent)?.rec, now, None);
+        }
         self.txn.dirs.remove(&n);
         let l = self.file(n)?;
         l.deleted = true;
@@ -889,22 +963,25 @@ impl Vol {
                 self.name_free(new_parent, &long, new_name)?;
             }
             self.txn.mutating = true;
-            self.remove_entries(old_parent, &old_values)?;
+            self.remove_entries(old_parent, n, &old_values)?;
         } else {
             self.name_free(new_parent, &long, new_name)?;
             self.txn.mutating = true;
         }
         let plan = self.plan_names(new_parent, &long)?;
-        let base = NameValue {
-            parent: pref,
-            namespace: 1,
-            name: long.clone(),
-            ..old.clone()
-        };
+        let base = current_name(
+            &rec,
+            &NameValue {
+                parent: pref,
+                namespace: 1,
+                name: long.clone(),
+                ..old.clone()
+            },
+        );
         let values = Self::name_values(&plan, &long, &base);
         self.insert_names(new_parent, file_ref(n, rec.seq), &values, new_name)?;
         if !same {
-            self.remove_entries(old_parent, &old_values)?;
+            self.remove_entries(old_parent, n, &old_values)?;
         }
         let now = self.now();
         {
@@ -913,6 +990,7 @@ impl Vol {
             for v in &values {
                 l.rec.add(links::file_name_attr(v))?;
             }
+            l.rec.links = u16::try_from(links::link_count(&l.rec)?).unwrap_or(u16::MAX);
             touch(&mut l.rec, now, None);
         }
         for p in [old_parent, new_parent] {
@@ -1014,9 +1092,12 @@ impl Vol {
         // The entries duplicate the names: change them with the record.
         for (_, old) in &names {
             let parent = old.parent & REF_MASK;
+            // Hard links may have the same name in two folders.
             let new = values
                 .iter()
-                .find(|v| v.namespace == old.namespace && v.name == old.name)
+                .find(|v| {
+                    v.namespace == old.namespace && v.name == old.name && v.parent == old.parent
+                })
                 .cloned()
                 .ok_or_else(|| other(STRUCTURE, Location::Object(n), "name vanished"))?;
             let d = self.dir(parent)?;
@@ -1391,7 +1472,10 @@ impl Vol {
                 record_size: rs,
                 cluster_size: cs,
                 upcase: &up,
-                reuse: exts,
+                // Never an old extension record: the old layout stays whole
+                // on disk until the base record, written in one piece, names
+                // the new one. A crash leaves one layout or the other.
+                reuse: Vec::new(),
                 pin_first_extent: None,
                 alloc_record: &mut alloc_record,
                 alloc_clusters: &mut alloc_clusters,
@@ -1418,8 +1502,8 @@ impl Vol {
             }
             let bytes = base.encode(rs)?;
             self.txn.steps.push((prio, Step::Record(n, bytes)));
-            for f in placed.freed {
-                self.stage_free_record(f)?;
+            for (old, _) in exts {
+                self.stage_free_record(old)?;
             }
         }
         Ok(())

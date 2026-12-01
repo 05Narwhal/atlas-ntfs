@@ -108,8 +108,16 @@ pub fn names_of(rec: &Rec) -> Result<Vec<(usize, NameValue)>> {
     Ok(out)
 }
 
-/// The link count: names that are not DOS names (a Win32 + DOS pair is one).
+/// The hard link count as Windows keeps it in the record header: every
+/// `$FILE_NAME`, DOS names included (measured: a Win32 + DOS pair is 2, of a
+/// file and of a folder; three hard links are 3).
 pub fn link_count(rec: &Rec) -> Result<usize> {
+    Ok(names_of(rec)?.len())
+}
+
+/// The ways the item can be reached: its names that are not DOS names (a
+/// Win32 + DOS pair is one).
+pub fn name_count(rec: &Rec) -> Result<usize> {
     Ok(names_of(rec)?
         .iter()
         .filter(|(_, n)| n.namespace != dos::DOS)
@@ -124,8 +132,7 @@ pub fn add_link(rec: &mut Rec, name: &NameValue) -> Result<()> {
             "NTFS has no hard links to folders",
         )));
     }
-    let count = link_count(rec)?;
-    if name.namespace != dos::DOS && count >= MAX_LINKS {
+    if link_count(rec)? >= MAX_LINKS {
         return Err(Error::NoSpace {
             needed: 1,
             free: 0,
@@ -147,26 +154,33 @@ pub struct Removed {
 }
 
 /// Removes the name `name` in folder `parent` (a record number) and its DOS
-/// partner, and sets the link count. A DOS name belongs to the long name it
-/// was made from ([`dos::belongs_to`]); two long names of one file in one
+/// partner, and sets the link count. Only a Win32 name has a DOS partner, the
+/// one made from it ([`dos::belongs_to`]); two Win32 names of one file in one
 /// folder that fit the same DOS name cannot be told apart, and that is
-/// `Unsupported` rather than a guess.
+/// `Unsupported` rather than a guess. A name that matches exactly goes before
+/// one that matches only when case is folded.
 pub fn remove_name(rec: &mut Rec, parent: u64, name: &[u16], up: &Upcase) -> Result<Removed> {
     let names = names_of(rec)?;
     let in_parent = |n: &NameValue| n.parent & REF_MASK == parent & REF_MASK;
-    let Some((at, target)) = names.iter().find(|(_, n)| {
-        n.namespace != dos::DOS
-            && in_parent(n)
-            && up.compare(n.name.iter().copied(), name.iter().copied()) == Ordering::Equal
-    }) else {
+    let long = |n: &NameValue| n.namespace != dos::DOS && in_parent(n);
+    let found = names
+        .iter()
+        .find(|(_, n)| long(n) && n.name == name)
+        .or_else(|| {
+            names.iter().find(|(_, n)| {
+                long(n)
+                    && up.compare(n.name.iter().copied(), name.iter().copied()) == Ordering::Equal
+            })
+        });
+    let Some((at, target)) = found else {
         return Err(Error::NotFound { node: rec.number });
     };
     let mut gone = vec![*at];
-    if target.namespace != dos::WIN32_AND_DOS {
+    if target.namespace == dos::WIN32 {
         let owners: Vec<&NameValue> = names
             .iter()
             .map(|(_, n)| n)
-            .filter(|n| n.namespace != dos::DOS && in_parent(n))
+            .filter(|n| n.namespace == dos::WIN32 && in_parent(n))
             .collect();
         for (i, d) in names
             .iter()
@@ -196,8 +210,8 @@ pub fn remove_name(rec: &mut Rec, parent: u64, name: &[u16], up: &Upcase) -> Res
     for i in gone {
         rec.attrs.remove(i);
     }
-    let remaining = link_count(rec)?;
-    rec.links = u16::try_from(remaining).unwrap_or(u16::MAX);
+    let remaining = name_count(rec)?;
+    rec.links = u16::try_from(link_count(rec)?).unwrap_or(u16::MAX);
     Ok(Removed {
         names: removed,
         remaining,
@@ -499,15 +513,15 @@ mod tests {
     }
 
     #[test]
-    fn links_are_counted_without_dos_names() {
+    fn the_link_count_includes_dos_names_as_windows_counts() {
         let mut r = file(&[
             name(5, "Long File Name Here.txt", WIN32),
             name(5, "LONGFI~1.TXT", 2),
         ]);
-        assert_eq!(r.links, 1);
+        assert_eq!((r.links, name_count(&r).unwrap()), (2, 1));
         add_link(&mut r, &name(48, "hard-c.txt", 0)).unwrap();
-        assert_eq!(r.links, 2);
-        assert_eq!(link_count(&r).unwrap(), 2);
+        assert_eq!((r.links, name_count(&r).unwrap()), (3, 2));
+        assert_eq!(link_count(&r).unwrap(), 3);
         // Folders have no links.
         let mut d = Rec::new(61, 1, IS_DIR);
         assert!(matches!(
@@ -546,6 +560,14 @@ mod tests {
         assert_eq!(got.names.len(), 2);
         assert_eq!(got.remaining, 1);
         assert_eq!(r.links, 1);
+        // A hard link is no owner of the DOS name.
+        let mut r2 = file(&[
+            name(5, "Long File Name Here.txt", WIN32),
+            name(5, "LONGFI~1.TXT", 2),
+            name(5, "Long File Copy.txt", 0),
+        ]);
+        let got = remove_name(&mut r2, 5, &u("Long File Copy.txt"), &up()).unwrap();
+        assert_eq!((got.names.len(), got.remaining, r2.links), (1, 1, 2));
         assert_eq!(names_of(&r).unwrap().len(), 1);
         // The last name: nothing remains.
         let got = remove_name(&mut r, 48, &u("hard.txt"), &up()).unwrap();
@@ -564,11 +586,11 @@ mod tests {
 
     #[test]
     fn two_long_names_in_one_folder_that_share_a_short_name_are_not_guessed() {
-        // `collide-1` and `collide-2` in one folder, one DOS name `COLLID~1`.
+        // Two Win32 names in one folder, one DOS name `COLLID~1` (damage).
         let mut r = file(&[
             name(5, "collide-name-1.txt", WIN32),
             name(5, "COLLID~1.TXT", 2),
-            name(5, "collide-name-2.txt", 0),
+            name(5, "collide-name-2.txt", WIN32),
         ]);
         let e = remove_name(&mut r, 5, &u("collide-name-1.txt"), &up()).unwrap_err();
         assert!(matches!(e, Error::Unsupported(_)));
