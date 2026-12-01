@@ -546,7 +546,11 @@ impl Vol {
 
     fn data_attr(&self, s: Stored) -> Attr {
         match s.resident {
-            Some(bytes) => Attr::resident(attr::DATA, "", bytes),
+            Some(bytes) => {
+                let mut a = Attr::resident(attr::DATA, "", bytes);
+                a.flags = s.flags;
+                a
+            }
             None => {
                 let mut body = NonRes::new(s.runs, s.coverage, s.len, s.len);
                 if s.flags != 0 {
@@ -1079,6 +1083,16 @@ impl Vol {
             let l = self.file(n)?;
             set_si_attributes(&mut l.rec, |_| new_si);
             for a in &mut l.rec.attrs {
+                // A resident file has nothing to rewrite: only its flag.
+                if toggles
+                    && !dir
+                    && a.ty == attr::DATA
+                    && a.name.is_empty()
+                    && matches!(a.value, Value::Resident { .. })
+                {
+                    a.flags = (a.flags & !attr::FLAG_COMPRESSED)
+                        | if compressed { attr::FLAG_COMPRESSED } else { 0 };
+                }
                 match (&mut a.value, a.ty) {
                     (Value::Resident { data, .. }, attr::FILE_NAME) => {
                         let mut v = NameValue::parse(data)?;

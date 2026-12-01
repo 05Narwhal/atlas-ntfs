@@ -183,6 +183,14 @@ fn small_and_empty_files_in_a_compressed_folder_stay_resident_with_the_flag() {
         let rec = rec_of(&fs, f);
         assert!(data_of(&rec).1.is_none(), "resident");
         assert_eq!(si_attrs(&rec) & 0x800, 0x800, "the flag is inherited");
+        assert_eq!(data_of(&rec).0, attr::FLAG_COMPRESSED, "on $DATA too");
+    }
+    // Toggling a resident file moves the flag on its data both ways.
+    for (on, flags) in [(false, 0), (true, attr::FLAG_COMPRESSED)] {
+        let bits = if on { FileAttributes::COMPRESSED } else { 0 };
+        fs.set_attributes(tiny, FileAttributes(bits)).unwrap();
+        assert_eq!(data_of(&rec_of(&fs, tiny)).0, flags);
+        assert_eq!(read(&fs, tiny), b"hello");
     }
     assert_eq!(read(&fs, tiny), b"hello");
     // A sub-folder inherits it too, and so does a big file; an explicit

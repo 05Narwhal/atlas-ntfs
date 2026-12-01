@@ -3,6 +3,12 @@
 
 //! `$LogFile`: is the log clean?
 //!
+//! The writer only reads it. It adds no log records, so a clean log stays
+//! exactly as Windows left it. Windows rejects the other forms of an emptied
+//! log (measured, Disk Atlas unit N7): filled with `0xFF` it hides every file
+//! on a read-only mount, and with the restart pages kept and the rest `0xFF`
+//! it reports a corruption on the next read-write mount.
+//!
 //! The log starts with two restart pages (`RSTR`, or `CHKD` after a
 //! `chkdsk`), the first at offset 0 and the second one system page later.
 //! Each holds a restart area with the log's current LSN, the list of clients

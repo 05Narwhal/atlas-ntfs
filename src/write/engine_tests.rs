@@ -787,3 +787,31 @@ fn dump_mft_record() {
         }
     }
 }
+
+/// Design §4.1 (N7): the writer never writes `$LogFile`, in either clean
+/// form. Windows rejects a log that was emptied for it.
+#[test]
+fn no_operation_ever_writes_the_log() {
+    use super::fixture::clean_log;
+    for log in [clean_log(), vec![0xFF; clean_log().len()]] {
+        let image = Fixture {
+            nonres_mft_bitmap: true,
+            log: log.clone(),
+            ..Fixture::default()
+        }
+        .build();
+        let at = image
+            .windows(log.len())
+            .position(|w| w == log)
+            .expect("the log is in the image");
+        let t = Arc::new(MemTarget::new(image));
+        let fs = mount_writable(t.clone(), opts()).expect("mounts");
+        let root = fs.root();
+        let d = fs.create_dir(root, "d", &NewTimes::default()).expect("dir");
+        let f = put(&fs, d, "a.bin", &pattern(50_000, 3));
+        fs.remove(f).expect("remove");
+        fs.close().expect("close");
+        assert_eq!(&t.snapshot()[at..at + log.len()], &log[..]);
+        mount_writable(Arc::new(MemTarget::new(t.snapshot())), opts()).expect("mounts again");
+    }
+}

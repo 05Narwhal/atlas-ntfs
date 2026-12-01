@@ -21,7 +21,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::alloc::{Bits, ClusterMap};
 use super::index::IndexWriter;
-use super::logfile::{self, LogState};
 use super::mft::RecordMap;
 use super::record::{Rec, Value};
 use super::stream::{self, RunsStore, refuse};
@@ -122,15 +121,11 @@ pub(crate) struct Vol {
     pub mft_runs: Vec<Run>,
     pub mirror_runs: Vec<Run>,
     pub mirror_bytes: u64,
-    pub log_runs: Vec<Run>,
-    pub log_len: u64,
     pub bitmap_runs: Vec<Run>,
     pub mbitmap_runs: Vec<Run>,
     pub clusters: ClusterMap,
     pub records: RecordMap,
     pub opts: WriteOptions,
-    /// The log is in the reset form on disk.
-    pub log_reset: bool,
     /// The volume's dirty bit is set on disk.
     pub dirty: bool,
     pub failed: bool,
@@ -179,7 +174,6 @@ impl Vol {
             };
         let (mft_runs, mft_len, _) = stream_of(0, attr::DATA, &[])?;
         let (mirror_runs, mirror_bytes, _) = stream_of(1, attr::DATA, &[])?;
-        let (log_runs, log_len, _) = stream_of(2, attr::DATA, &[])?;
         let (bitmap_runs, _, bitmap_src) = stream_of(6, attr::DATA, &[])?;
         let (mbitmap_runs, _, mbitmap_src) = stream_of(0, attr::BITMAP, &[])
             .map_err(|_| refuse("The MFT bitmap is resident: unusual volume layout, read-only"))?;
@@ -211,7 +205,6 @@ impl Vol {
             mbitmap_src,
             mft_len.checked_div(u64::from(geo.record_size)).unwrap_or(0),
         )?;
-        let log_reset = matches!(logfile::check(&*stream_source(fs, 2)?)?, LogState::Reset);
         let flags = fs.volume_state()?.flags;
         Ok(Self {
             target,
@@ -222,14 +215,11 @@ impl Vol {
             mft_runs,
             mirror_runs,
             mirror_bytes,
-            log_runs,
-            log_len,
             bitmap_runs,
             mbitmap_runs,
             clusters,
             records,
             opts,
-            log_reset,
             dirty: flags & VOLUME_DIRTY != 0,
             failed: false,
             dos_names: false,
@@ -349,20 +339,11 @@ impl Vol {
         Ok(())
     }
 
-    /// The first write of any operation: the log reset, then the dirty bit.
+    /// The first write of any operation: the dirty bit. `$LogFile` is not
+    /// touched: the mount refused a log that is not clean, we add no log
+    /// records, and Windows rejects a log emptied by anyone else on a
+    /// read-only mount (design §4.1, measured in N7).
     pub fn ensure_dirty(&mut self) -> Result<()> {
-        if !self.log_reset {
-            stream::fill(
-                &*self.target,
-                &self.log_runs,
-                self.cs,
-                0,
-                self.log_len,
-                0xFF,
-            )?;
-            self.flush()?;
-            self.log_reset = true;
-        }
         if !self.dirty {
             self.set_dirty_flag(true)?;
         }
@@ -513,13 +494,6 @@ impl Vol {
         }
         Ok(())
     }
-}
-
-fn stream_source(fs: &Ntfs, n: u64) -> Result<Arc<dyn BlockSource>> {
-    let node = fs.ctx().load(n)?;
-    node.data
-        .map(|d| d.source())
-        .ok_or_else(|| other(STRUCTURE, Location::Object(n), "no $DATA"))
 }
 
 /// A volume mounted for writing. Reads and operations may come from any thread.

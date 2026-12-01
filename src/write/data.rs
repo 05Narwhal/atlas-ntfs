@@ -378,7 +378,13 @@ impl Vol {
             if progress(len).is_break() {
                 return Err(Error::Cancelled);
             }
-            return Ok(Stored::resident(buf));
+            let mut stored = Stored::resident(buf);
+            // A compressed file says so on its `$DATA` even while it is
+            // resident: Windows reports the attribute from that flag (N7).
+            if opts.compress && self.cs <= MAX_COMPRESS_CLUSTER {
+                stored.flags = FLAG_COMPRESSED;
+            }
+            return Ok(stored);
         }
         let compress = opts.compress && self.cs <= MAX_COMPRESS_CLUSTER;
         let unit_clusters = if compress {

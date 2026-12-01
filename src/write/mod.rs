@@ -7,8 +7,8 @@
 //! [`volume`] (nothing is written by the mount). Operations run as
 //! transactions ([`engine`]): they stage records, index changes and
 //! allocations in memory, and one commit writes them in the order of design
-//! §4.3. `$LogFile` is reset on the first write and the volume's dirty bit
-//! is set until `close`.
+//! §4.3. `$LogFile` is never written: the mount requires it clean and we add
+//! no records. The volume's dirty bit is set until `close`.
 
 pub mod alloc;
 pub(crate) mod data;
@@ -41,6 +41,8 @@ pub(crate) mod fixture;
 mod index_tests;
 #[cfg(test)]
 mod measure_tests;
+#[cfg(test)]
+mod n7_tests;
 #[cfg(test)]
 mod placement_tests;
 #[cfg(test)]

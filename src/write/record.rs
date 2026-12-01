@@ -11,7 +11,7 @@
 //! | offset | field |
 //! |---|---|
 //! | 0x00 | `FILE`, update sequence array offset (0x30) and count (strides + 1) |
-//! | 0x08 | `$LogFile` sequence number (0: the log is reset) |
+//! | 0x08 | `$LogFile` sequence number (0: no log record of ours) |
 //! | 0x10 | sequence number, hard link count, offset of the first attribute |
 //! | 0x16 | flags, bytes in use, bytes allocated |
 //! | 0x20 | base record reference, next attribute id, the record's own number at 0x2C |
@@ -297,7 +297,8 @@ pub struct Rec {
     pub flags: u16,
     /// File reference of the base record; 0 for a base record.
     pub base: u64,
-    /// `$LogFile` sequence number (0 after the reset).
+    /// `$LogFile` sequence number: kept when a record is rewritten, 0 for a
+    /// new one.
     pub lsn: u64,
     /// The id the next added attribute gets.
     pub next_id: u16,
