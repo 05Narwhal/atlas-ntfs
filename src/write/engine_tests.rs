@@ -260,6 +260,24 @@ impl BlockTarget for Cut {
     }
 }
 
+/// With `ATLAS_NTFS_CUT_DUMP=<folder>` set, keeps the image left by a few of the cuts (the first, the
+/// last and three between) as `<test name>-<cut>.img`, for Windows' own check (Y4 Z, the release bar).
+fn dump_cut(n: i64, total: i64, image: &[u8]) {
+    let Ok(dir) = std::env::var("ATLAS_NTFS_CUT_DUMP") else {
+        return;
+    };
+    let picks = [0, total / 4, total / 2, total * 3 / 4, total - 1];
+    if !picks.contains(&n) {
+        return;
+    }
+    let name = std::thread::current()
+        .name()
+        .unwrap_or("cut")
+        .replace("::", "-");
+    std::fs::create_dir_all(&dir).expect("the dump folder");
+    std::fs::write(format!("{dir}/{name}-{n}.img"), image).expect("a dumped image");
+}
+
 /// Runs `op` on a fresh fixture with writes cut after every count from 0 to
 /// the number the whole operation makes; after each cut the bytes must be
 /// crash-safe and mount.
@@ -315,6 +333,7 @@ pub(crate) fn crash_cuts_on(
         assert!(!ok, "cut {n} of {total} made the operation fail");
         let r = crate::check::check(Arc::new(MemTarget::new(mem.snapshot())));
         assert!(r.is_crash_safe(), "cut {n} of {total}: {:?}", r.problems);
+        dump_cut(n, total, &mem.snapshot());
         let _ = base.len();
         let again =
             crate::mount(Arc::new(MemTarget::new(mem.snapshot()))).expect("mounts after a cut");
