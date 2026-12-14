@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 26.1.1-a
 
+- Licence: MPL-2.0 (was GPL-3.0-or-later). The version moves to 26.1.1-a so the new licence is on crates.io; earlier releases keep theirs.
 - Read side: `volinfo` ($VOLUME_INFORMATION version and flags, `Ntfs::volume_state`), `node::Ctx::attributes` (every attribute of a file with its stream or value).
 - `write::logfile` (is the $LogFile clean?) and `write::volume::preflight` / `Ntfs::check_writable` (the read-only checks that come before any write). Nothing writes yet.
 
