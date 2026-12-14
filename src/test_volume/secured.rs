@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
 //! The standard test volume with a `$Secure` file and security ids on some of

@@ -1,9 +1,9 @@
 [package]
 name = "atlas-ntfs"
-version = "26.0.2-a"
+version = "26.0.3-a"
 edition = "2024"
 rust-version = "1.88"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 description = "Read NTFS volumes: MFT records, attribute lists, $I30 indexes, LZNT1 compression, alternate data streams and reparse points."
 repository = "https://github.com/05Narwhal/atlas-ntfs"
 documentation = "https://disk-atlas.julianloy.com/docs"
@@ -13,7 +13,7 @@ categories = ["filesystem", "parser-implementations"]
 authors = ["Julian A. Loy"]
 
 [dependencies]
-atlas-fs-core = { version = "26.0.2-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
 
 [dev-dependencies]
 # SHA-256 of file content in the tests that read a real image.
