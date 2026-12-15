@@ -35,7 +35,7 @@ const NTFS_WRITE: &[Cell] = &[
         Cell::new(F::Acls, L::Partial).note("set_security exists; the audit decides which operations keep descriptors right (lane N)"),
         Cell::new(F::AltStreams, L::Partial).note("lane N audits create and remove of streams"),
         Cell::new(F::Journal, L::NotSupported).note("$LogFile is not written (lane N)"),
-        Cell::new(F::VerifyAfterWrite, L::NotSupported).note("built in Y5 A2; on by default except NTFS on Windows"),
+        Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
         Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
 ];
 
