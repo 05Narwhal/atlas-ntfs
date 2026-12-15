@@ -50,6 +50,8 @@ mod index_tests;
 #[cfg(test)]
 mod measure_tests;
 #[cfg(test)]
+mod n1_tests;
+#[cfg(test)]
 mod n4_tests;
 #[cfg(test)]
 mod n7_tests;
