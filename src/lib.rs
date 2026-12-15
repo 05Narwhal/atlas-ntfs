@@ -1235,3 +1235,6 @@ mod tests {
         assert!(compressed >= 2, "ntfs-3g stored no compressed file");
     }
 }
+
+mod capabilities;
+pub use capabilities::CAPABILITIES;

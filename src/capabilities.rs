@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 Julian A. Loy.
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+// If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//! What this crate can do, as data (Y5 A1). The README table is generated from it;
+//! `tests/capabilities.rs` fails when the two drift apart.
+
+use atlas_fs_core::capability::{
+    Capabilities, Cell, Feature as F, Kind, Level as L, NameRule, NameUnit,
+};
+
+const NTFS_READ: &[Cell] = &[
+    Cell::new(F::Browse, L::RealImages)
+        .proof("release:NTFS")
+        .note("Windows-made base volumes"),
+    Cell::new(F::ReadData, L::RealImages).proof("release:NTFS"),
+    Cell::new(F::Compression, L::Implemented).note("LZNT1"),
+    Cell::new(F::AltStreams, L::Implemented).note("read as extended attributes"),
+    Cell::new(F::SymLinks, L::Implemented).note("reported as stored, never followed"),
+    Cell::new(F::HardLinks, L::Implemented),
+    Cell::new(F::Acls, L::Partial).note(
+        "raw security descriptors through FileSystem::security; not interpreted (lane N audits)",
+    ),
+    Cell::new(F::Encryption, L::NotSupported).note("EFS files report Unsupported"),
+    Cell::new(F::Journal, L::NotSupported).note("$LogFile is not replayed (lane N, P1)"),
+];
+
+const NTFS_WRITE: &[Cell] = &[
+        Cell::new(F::Create, L::RealDevices).proof("release:NTFS").note("on Windows, proven on a real device (Julian)"),
+        Cell::new(F::Rename, L::RealDevices).proof("release:NTFS").note("on Windows, proven on a real device (Julian)"),
+        Cell::new(F::Remove, L::RealDevices).proof("release:NTFS").note("on Windows, proven on a real device (Julian)"),
+        Cell::new(F::Overwrite, L::RealDevices).proof("release:NTFS").note("on Windows, proven on a real device (Julian)"),
+        Cell::new(F::Check, L::RealImages).proof("release:NTFS").note("Windows chkdsk after its own replay; ntfsfix -n"),
+        Cell::new(F::CrashSafety, L::Partial).proof("release:NTFS").note("25 cuts on a Windows-made base: chkdsk clean on 9, the other 16 clean after chkdsk /f /x (the $MFTMirr lags the $MFT)"),
+        Cell::new(F::Acls, L::Partial).note("set_security exists; the audit decides which operations keep descriptors right (lane N)"),
+        Cell::new(F::AltStreams, L::Partial).note("lane N audits create and remove of streams"),
+        Cell::new(F::Journal, L::NotSupported).note("$LogFile is not written (lane N)"),
+        Cell::new(F::VerifyAfterWrite, L::NotSupported).note("built in Y5 A2; on by default except NTFS on Windows"),
+        Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
+];
+
+/// What this crate reads and writes, per feature, and how each is known.
+pub const CAPABILITIES: &[Capabilities] =
+    &[
+        Capabilities::new("ntfs", "NTFS", Kind::Filesystem, NTFS_READ, NTFS_WRITE)
+            .crate_name("atlas-ntfs")
+            .name_rule(
+                NameRule::new(
+                    255,
+                    NameUnit::Utf16,
+                    "UTF-16, case-insensitive through $UpCase",
+                )
+                .forbidden("NUL, slash, backslash, colon, and the Windows device names"),
+            ),
+    ];
