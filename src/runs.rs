@@ -189,6 +189,18 @@ impl FileData {
     pub fn cluster_size(&self) -> u64 {
         self.cluster_size
     }
+
+    /// The initialized size: bytes at and after it read as zeros.
+    pub fn initialized(&self) -> u64 {
+        self.init
+    }
+
+    /// True when the byte at `offset` is in a hole of the run list (no clusters behind it).
+    pub fn is_hole(&self, offset: u64) -> bool {
+        self.runs
+            .find(offset.checked_div(self.cluster_size).unwrap_or(0))
+            .is_some_and(|run| run.lcn.is_none())
+    }
 }
 
 impl FileData {

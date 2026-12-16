@@ -427,7 +427,9 @@ impl Ntfs {
         })?;
         match efs::open_key(&info, &*provider)? {
             Some(key) => Ok(Arc::new(efs::EfsStream::new(file, &key)?)),
-            None => Err(Error::Unsupported(efs::NO_KEY.into())),
+            None => Err(Error::Unsupported(
+                format!("{} [{}]", efs::NO_KEY, info.wanted()).into(),
+            )),
         }
     }
 

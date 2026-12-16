@@ -31,10 +31,35 @@ const STRUCTURE: &str = "NTFS $EFS";
 
 /// Longest `$EFS` stream read (a real one is under a kilobyte per key).
 pub const MAX_STREAM: usize = 256 * 1024;
+/// What every refusal to read an EFS file for want of a key starts with.
+pub const KEY_ERROR_PREFIX: &str = "encrypted with EFS: ";
 /// What `open` says when no key provider has been set.
 pub const NO_PROVIDER: &str = "encrypted with EFS: no certificate has been chosen";
-/// What `open` says when the provider holds none of the file's keys.
+/// What `open` says when the provider holds none of the file's keys (the file's certificate
+/// follows in brackets).
 pub const NO_KEY: &str = "encrypted with EFS: none of the chosen certificates opens this file";
+
+/// True when `error` is a refusal to read an EFS file for want of a key: the app then asks
+/// for a certificate instead of reporting a failure.
+pub fn is_key_error(error: &Error) -> bool {
+    matches!(error, Error::Unsupported(s) if s.starts_with(KEY_ERROR_PREFIX))
+}
+
+impl EfsInfo {
+    /// The certificates the file wants, as `name (hash)` for a message.
+    pub fn wanted(&self) -> String {
+        self.entries()
+            .map(|e| {
+                format!(
+                    "{} ({})",
+                    e.name,
+                    hex(e.thumbprint.get(..4).unwrap_or_default())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
 
 /// The only `$EFS` version read (Windows 2000 and later write 2).
 pub const VERSION: u32 = 2;
@@ -391,7 +416,7 @@ mod stream {
     /// The IV of the sector at offset 0, measured on Windows-made volumes (the same for
     /// every file and key). The IV of the sector at byte offset `o` is this value with `o`
     /// added to each of its two little-endian 64-bit halves.
-    const IV0: [u8; 16] = [
+    pub(super) const IV0: [u8; 16] = [
         0x12, 0x13, 0x16, 0xe9, 0x7b, 0x65, 0x16, 0x58, 0x61, 0x89, 0x91, 0x44, 0xbe, 0xad, 0x89,
         0x19,
     ];
@@ -460,7 +485,13 @@ mod stream {
                 self.data.read_mapped(first, chunk)?;
                 let mut at = first;
                 for s in chunk.as_chunks_mut::<SECTOR>().0 {
-                    self.sector(at, s);
+                    // Past the initialized size and in a hole, a stream reads as zeros: that
+                    // is not cipher text, and decrypting it would give noise.
+                    if at >= self.data.initialized() || self.data.is_hole(at) {
+                        s.fill(0);
+                    } else {
+                        self.sector(at, s);
+                    }
                     at = at.saturating_add(SECTOR_BYTES);
                 }
                 let avail = chunk.get(within..).unwrap_or_default();
@@ -632,5 +663,111 @@ pub(crate) mod tests {
         assert!(open_key(&info, &Fixed(Some(blob))).unwrap().is_some());
         // Garbage that a provider with implicit padding rejection can return is an error.
         assert!(open_key(&info, &Fixed(Some(vec![0u8; 93]))).is_err());
+    }
+
+    /// The stream keeps its zeros: a hole of the run list and the bytes past the initialized
+    /// size read as zeros, not as decrypted noise, and a stream whose run list is short fails.
+    #[cfg(feature = "efs")]
+    #[test]
+    fn a_hole_and_the_bytes_past_the_initialized_size_read_as_zeros() {
+        use crate::runs::{FileData, RunList};
+        use aes::cipher::{BlockCipherEncrypt, KeyInit};
+        use atlas_fs_core::io::block::{BlockSource, MemSource};
+        use std::sync::Arc;
+
+        let key_bytes = [9u8; 32];
+        let cipher = aes::Aes256::new_from_slice(&key_bytes).unwrap();
+        // Plain text of the four clusters (1024 bytes each): data, data, a hole, data.
+        let plain: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8 | 1).collect();
+        let (size, init) = (3500u64, 3300u64);
+        let mut clear = plain.clone();
+        clear[2048..3072].fill(0);
+        clear[3300..].fill(0);
+        let encrypt = |off: u64, sector: &[u8]| -> Vec<u8> {
+            let mut prev = [0u8; 16];
+            prev.copy_from_slice(&{
+                let mut iv = super::stream::IV0;
+                for half in iv.as_chunks_mut::<8>().0 {
+                    *half = u64::from_le_bytes(*half).wrapping_add(off).to_le_bytes();
+                }
+                iv
+            });
+            let mut out = Vec::new();
+            for block in sector.as_chunks::<16>().0 {
+                let mut x = [0u8; 16];
+                for ((o, b), p) in x.iter_mut().zip(block).zip(prev) {
+                    *o = b ^ p;
+                }
+                let mut b = aes::Block::from(x);
+                cipher.encrypt_block(&mut b);
+                prev.copy_from_slice(&b);
+                out.extend_from_slice(&b);
+            }
+            out
+        };
+        // The disk: clusters 0 and 1 are the first two clusters, 2 and 3 hold the last one
+        // (the hole has none).
+        let mut disk = Vec::new();
+        for (i, sector) in clear.chunks(512).enumerate() {
+            if (2048..3072).contains(&(i * 512)) {
+                continue;
+            }
+            disk.extend(encrypt(i as u64 * 512, sector));
+        }
+        let mut runs = RunList::new();
+        // 2 clusters at lcn 0, 1 sparse, 1 at lcn 2.
+        runs.extend(
+            0,
+            &[0x11, 0x02, 0x00, 0x01, 0x01, 0x11, 0x01, 0x02, 0x00],
+            16,
+            1024,
+            99,
+        )
+        .unwrap();
+        let data = Arc::new(FileData::new(
+            Arc::new(MemSource::new(&disk[..])),
+            runs,
+            1024,
+            size,
+            init,
+        ));
+        let key = {
+            let mut blob = Vec::new();
+            for v in [32u32, 32, 0x6610, 0] {
+                blob.extend(v.to_le_bytes());
+            }
+            blob.extend(key_bytes);
+            FileKey::from_blob(&blob).unwrap()
+        };
+        let stream = EfsStream::new(Arc::clone(&data), &key).unwrap();
+        let mut got = vec![0u8; 3500];
+        stream.read_at(0, &mut got).unwrap();
+        assert_eq!(got, &clear[..3500]);
+        // A small read across the hole edge and one that ends at the size.
+        let mut part = vec![0u8; 1100];
+        stream.read_at(1500, &mut part).unwrap();
+        assert_eq!(part, &clear[1500..2600]);
+        let mut tail = vec![0u8; 20];
+        stream.read_at(3480, &mut tail).unwrap();
+        assert_eq!(tail, &clear[3480..3500]);
+        // A stream longer than its run list fails, it does not panic or invent bytes.
+        let short = Arc::new(FileData::new(
+            Arc::new(MemSource::new(&disk[..])),
+            {
+                let mut r = RunList::new();
+                r.extend(0, &[0x11, 0x01, 0x00, 0x00], 16, 1024, 99)
+                    .unwrap();
+                r
+            },
+            1024,
+            3000,
+            3000,
+        ));
+        assert!(
+            EfsStream::new(short, &key)
+                .unwrap()
+                .read_at(0, &mut [0u8; 3000])
+                .is_err()
+        );
     }
 }
