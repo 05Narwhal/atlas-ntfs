@@ -42,6 +42,8 @@ mod batch_tests;
 #[cfg(test)]
 mod data_tests;
 #[cfg(test)]
+mod efs_tests;
+#[cfg(test)]
 pub(crate) mod engine_tests;
 #[cfg(test)]
 pub(crate) mod fixture;

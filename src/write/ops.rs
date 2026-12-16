@@ -120,15 +120,27 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
     {
         return Some("This folder is case sensitive: not supported yet");
     }
-    let encrypted = rec
-        .attrs
-        .iter()
-        .any(|a| a.ty == attr::DATA && a.flags & attr::FLAG_ENCRYPTED != 0)
+    // EFS marks an item three ways, set together by Windows: the attribute bit in
+    // `$STANDARD_INFORMATION`, the flag on `$DATA`, and the `$EFS` stream.
+    let std_bit = std.is_some_and(|a| match &a.value {
+        Value::Resident { data, .. } => le32(data, 0x20).is_some_and(|v| v & 0x4000 != 0),
+        _ => false,
+    });
+    let encrypted = std_bit
+        || rec
+            .attrs
+            .iter()
+            .any(|a| a.ty == attr::DATA && a.flags & attr::FLAG_ENCRYPTED != 0)
         || rec.attrs.iter().any(|a| {
             a.ty == attr::LOGGED_UTILITY_STREAM && a.name.iter().copied().eq("$EFS".encode_utf16())
         });
     if encrypted && matches!(what, What::Overwrite | What::Streams) {
         return Some("This file is encrypted (EFS): its content cannot be changed");
+    }
+    // Windows encrypts what is made in an encrypted folder; this writer has no key and
+    // never encrypts, so a new item would sit there as plain text (Y5 N2).
+    if dir && encrypted && matches!(what, What::Create) {
+        return Some("This folder is encrypted (EFS): nothing can be made in it from here");
     }
     // A reparse point may be renamed, removed and given more names. What it
     // holds lives elsewhere (deduplication, compression, cloud files), so

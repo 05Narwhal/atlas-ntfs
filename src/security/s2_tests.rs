@@ -367,6 +367,31 @@ fn a_parent_that_passes_nothing_removes_the_inherited_entries() {
     assert!(dacl_of(&out).is_empty());
 }
 
+#[test]
+fn a_copy_keeps_owner_and_explicit_entries_and_takes_the_new_parents_inherited_ones() {
+    // N2: the descriptor a file copied to another folder (or volume) gets is its own,
+    // reinherited from the destination parent.
+    let old_parent = parent(vec![allow(OI | CI, rights::MODIFY, "S-1-5-18")]);
+    let mut source = inherit(&old_parent, false).unwrap();
+    source.owner = Some(sid("S-1-5-21-7-7-7-1005"));
+    source.set_rights(&sid("S-1-5-21-9-9-9-1000"), true, rights::READ, 0);
+    let new_parent = parent(vec![allow(OI | CI, rights::READ_EXECUTE, "S-1-5-32-545")]);
+    let out = reinherit(&source, &new_parent, false);
+    assert_eq!(out.owner, Some(sid("S-1-5-21-7-7-7-1005")));
+    let got = dacl_of(&out);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].sid, Some(sid("S-1-5-21-9-9-9-1000")));
+    assert!(!got[0].inherited());
+    assert_eq!(got[1].sid, Some(sid("S-1-5-32-545")));
+    assert!(got[1].inherited());
+    // What came from the old parent is gone, and the result round-trips.
+    assert!(got.iter().all(|a| a.sid != Some(sid("S-1-5-18"))));
+    assert_eq!(
+        Descriptor::parse(&out.to_bytes().unwrap()).unwrap().dacl,
+        out.dacl
+    );
+}
+
 // The editor.
 
 #[test]

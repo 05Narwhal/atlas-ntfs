@@ -45,7 +45,7 @@ Sizes and dates in a listing come from the folder's index entry, like Windows' o
 
 ## Limits
 
-The writer adds no `$LogFile` records and refuses a volume whose log is not clean or that is hibernated. A version 1.1 log, or one holding an operation this crate does not know, is not replayed (the volume is then read as it is). EFS-encrypted files report `Unsupported`.
+The writer adds no `$LogFile` records and refuses a volume whose log is not clean or that is hibernated. A version 1.1 log, or one holding an operation this crate does not know, is not replayed (the volume is then read as it is). EFS-encrypted files are listed and marked (`EntryFlags::ENCRYPTED`) and not read yet (`open` reports `Unsupported`); the writer never changes one or makes anything in an encrypted folder.
 
 ## Safety and robustness
 
@@ -116,8 +116,8 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Alternate data streams | implemented: read as extended attributes | partial: lane N audits create and remove of streams |
 | Symbolic links | implemented: reported as stored, never followed | - |
 | Hard links | implemented | - |
-| ACLs | partial: raw security descriptors through FileSystem::security; not interpreted (lane N audits) | partial: set_security exists; the audit decides which operations keep descriptors right (lane N) |
-| Encryption | not supported: EFS files report Unsupported | - |
+| ACLs | real images (`test:every_node_of_a_windows_made_volume_reads_back_a_valid_descriptor`): owner, group and every entry of the DACL and SACL are parsed (`security::Descriptor`); every item of a Windows-made volume with ACL folders reads back a valid descriptor, and `$Secure` is checked link by link; Properties shows them | real images (`release:NTFS`): a new item takes the parent's inheritable entries; `set_security` for one item and below a folder; Windows chkdsk clean with no event 55 on the images where the engine wrote `$Secure` (s5-inherit, s5-root, s5b-set, s5b-push, s5b-cross); a copy inside the volume keeps owner and explicit entries and re-inherits (the app, Y5 N2); reading the descriptors back with `icacls` was a hand check (y3 hand-check row 6) |
+| Encryption | partial: EFS files and folders are listed and marked (`EntryFlags::ENCRYPTED`); their content is not readable yet (`open` reports Unsupported) and a copy leaves them out | not supported (`test:nothing_is_written_into_an_encrypted_folder_and_an_encrypted_file_is_not_overwritten`): EFS is never written: an encrypted file's content and streams are not changed, nothing is made in an encrypted folder; renaming and removing them is allowed |
 | Journal | partial (`test:finished_changes_are_redone_and_unfinished_ones_taken_back`): an unclean $LogFile is replayed in memory: six crash images Windows 11 made (writers paused during the copy, 2 MiB logs only) match its own recovery file for file; a version 1.1 log or an operation not measured is not replayed and Ntfs::log_status says so | not supported: the writer adds no $LogFile records: it refuses an unclean log or hibernation and marks the volume dirty while it writes |
 | Create | - | real devices (`release:NTFS`): on Windows, proven on a real device (Julian) |
 | Rename and move | - | real devices (`release:NTFS`): on Windows, proven on a real device (Julian) |

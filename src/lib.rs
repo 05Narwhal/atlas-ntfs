@@ -547,13 +547,18 @@ fn count_set(bitmap: &dyn BlockSource, lo: u64, hi: u64, piece: &mut Vec<u8>) ->
     Ok(count)
 }
 
-/// What a listing says about a file: hidden or system entries are hidden.
+/// What a listing says about a file: hidden or system entries are hidden, EFS files are marked.
 fn entry_flags(attrs: u32) -> EntryFlags {
-    if attrs & (attr::ATTR_HIDDEN | attr::ATTR_SYSTEM) != 0 {
+    let mut flags = if attrs & (attr::ATTR_HIDDEN | attr::ATTR_SYSTEM) != 0 {
         EntryFlags::HIDDEN
     } else {
         EntryFlags::EMPTY
+    };
+    // EFS: the content is encrypted (a folder with the bit encrypts what is made in it).
+    if attrs & ATTR_ENCRYPTED != 0 {
+        flags = flags.with(EntryFlags::ENCRYPTED);
     }
+    flags
 }
 
 struct NtDir {
