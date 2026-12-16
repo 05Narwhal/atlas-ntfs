@@ -118,7 +118,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Hard links | implemented | - |
 | ACLs | partial: raw security descriptors through FileSystem::security; not interpreted (lane N audits) | partial: set_security exists; the audit decides which operations keep descriptors right (lane N) |
 | Encryption | not supported: EFS files report Unsupported | - |
-| Journal | partial (`test:finished_changes_are_redone_and_unfinished_ones_taken_back`): an unclean $LogFile is replayed in memory: six crash images made by Windows 11 match its own recovery file for file; a version 1.1 log or an operation not measured is not replayed and Ntfs::log_status says so | not supported: the writer adds no $LogFile records: it refuses an unclean log or hibernation and marks the volume dirty while it writes |
+| Journal | partial (`test:finished_changes_are_redone_and_unfinished_ones_taken_back`): an unclean $LogFile is replayed in memory: six crash images Windows 11 made (writers paused during the copy, 2 MiB logs only) match its own recovery file for file; a version 1.1 log or an operation not measured is not replayed and Ntfs::log_status says so | not supported: the writer adds no $LogFile records: it refuses an unclean log or hibernation and marks the volume dirty while it writes |
 | Create | - | real devices (`release:NTFS`): on Windows, proven on a real device (Julian) |
 | Rename and move | - | real devices (`release:NTFS`): on Windows, proven on a real device (Julian) |
 | Remove | - | real devices (`release:NTFS`): on Windows, proven on a real device (Julian) |

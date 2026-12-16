@@ -258,12 +258,8 @@ fn replay_log(fs: &Ntfs) -> Result<std::result::Result<Option<replay::Replayed>,
         return Ok(Err("the volume has no log"));
     };
     let log = data.source();
-    let mut head = [0u8; 4];
-    if log.len() >= 4 {
-        log.read_at(0, &mut head)?;
-    }
-    // A reset log (all 0xFF) and a closed one need nothing.
-    if head == [0xFF; 4] || write::logfile::check(&*log)?.is_clean() {
+    // A reset log (all 0xFF) and a closed one need nothing. A partly reset one is not clean.
+    if write::logfile::check(&*log)?.is_clean() {
         return Ok(Ok(None));
     }
     let read = match lfs::read(&*log)? {

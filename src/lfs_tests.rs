@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use crate::LogStatus;
 use crate::boot::Geometry;
 use crate::le::{u16_at, u64_at};
 use crate::lfs;
@@ -15,7 +16,7 @@ use crate::record::apply_fixups;
 use crate::replay::{Overlay, op, replay};
 use crate::runs::Resident;
 use crate::write::fixture::{CLUSTER, Fixture, MFT_AT};
-use atlas_fs_core::error::Location;
+use atlas_fs_core::error::{Error, Location};
 use atlas_fs_core::io::block::{BlockSource, MemSource};
 
 const PAGE: usize = 4096;
@@ -368,6 +369,37 @@ fn a_damaged_log_never_panics() {
         log[i] ^= 0xFF;
         let _ = replayed(&volume, log);
     }
+}
+
+#[test]
+fn the_writer_s_check_refuses_a_volume_read_through_a_replay() {
+    let mut fs = Fixture {
+        nonres_mft_bitmap: true,
+        ..Fixture::default()
+    }
+    .mount();
+    fs.check_writable().unwrap();
+    fs.log = LogStatus::Replayed {
+        redone: 1,
+        undone: 0,
+    };
+    assert!(matches!(fs.check_writable(), Err(Error::ReadOnly { .. })));
+}
+
+#[test]
+fn a_reset_log_is_clean_and_a_partly_reset_one_is_not() {
+    let status = |log: Vec<u8>| {
+        Fixture {
+            log,
+            ..Fixture::default()
+        }
+        .mount()
+        .log_status()
+    };
+    let mut log = vec![0xFF; 16 * CLUSTER];
+    assert_eq!(status(log.clone()), LogStatus::Clean);
+    log[7 * CLUSTER] = 0;
+    assert!(matches!(status(log), LogStatus::NotReplayed(_)));
 }
 
 /// Inputs for the `ntfs_log` fuzz target: a log that redoes, one that also undoes and frees,

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::attr;
 use crate::le::other;
-use crate::mount;
+use crate::mount_raw;
 use crate::record::{IN_USE, IS_DIR, REF_MASK};
 use crate::security::SECURE_RECORD;
 use crate::write::dos;
@@ -92,7 +92,8 @@ struct File {
     runs: Vec<(u32, Vec<(u64, u64)>)>,
 }
 
-/// Checks the NTFS volume in `source`.
+/// Checks the NTFS volume in `source` as it is on the disk: an unclean `$LogFile` is not
+/// replayed first.
 pub fn check(source: Arc<dyn BlockSource>) -> CheckReport {
     check_with(source, false)
 }
@@ -369,7 +370,7 @@ fn check_inner(
     under_bitlocker: bool,
     r: &mut CheckReport,
 ) -> Result<()> {
-    let fs = mount(source.clone())?;
+    let fs = mount_raw(source.clone())?;
     let (rs, cs) = (fs.geo.record_size as usize, u64::from(fs.geo.cluster_size));
     let mft: Arc<dyn BlockSource> = fs.mft.clone();
     let records = mft.len().checked_div(rs as u64).unwrap_or(0);

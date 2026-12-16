@@ -24,7 +24,7 @@ const NTFS_READ: &[Cell] = &[
     Cell::new(F::Encryption, L::NotSupported).note("EFS files report Unsupported"),
     Cell::new(F::Journal, L::Partial)
         .proof("test:finished_changes_are_redone_and_unfinished_ones_taken_back")
-        .note("an unclean $LogFile is replayed in memory: six crash images made by Windows 11 match its own recovery file for file; a version 1.1 log or an operation not measured is not replayed and Ntfs::log_status says so"),
+        .note("an unclean $LogFile is replayed in memory: six crash images Windows 11 made (writers paused during the copy, 2 MiB logs only) match its own recovery file for file; a version 1.1 log or an operation not measured is not replayed and Ntfs::log_status says so"),
 ];
 
 const NTFS_WRITE: &[Cell] = &[

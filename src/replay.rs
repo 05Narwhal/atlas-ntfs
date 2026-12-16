@@ -24,13 +24,17 @@ use atlas_fs_core::error::{Location, Result};
 use atlas_fs_core::io::block::{BlockSource, check_range};
 
 const SECTOR: u64 = 512;
-/// Most changed sectors kept (512 MiB of them).
-const MAX_SECTORS: usize = 1 << 20;
+/// Bounds of the changed sectors kept, per log size: a real log changes a small part of its
+/// own size in sectors, a hostile one is stopped before it holds much memory.
+const MIN_SECTORS: u64 = 1 << 14;
+const MAX_SECTORS: u64 = 1 << 19;
 
 /// The volume with the sectors a replay changed laid over it.
 pub struct Overlay {
     base: Arc<dyn BlockSource>,
     sectors: BTreeMap<u64, Box<[u8; 512]>>,
+    /// Most sectors it may hold.
+    limit: usize,
 }
 
 impl Overlay {
@@ -38,6 +42,7 @@ impl Overlay {
         Self {
             base,
             sectors: BTreeMap::new(),
+            limit: 0,
         }
     }
 
@@ -343,7 +348,7 @@ impl Target<'_> {
             }
             done = done.saturating_add(n);
         }
-        if v.sectors.len() > MAX_SECTORS {
+        if v.sectors.len() > v.limit {
             return Ok(Err("the replay changes more than it can hold"));
         }
         Ok(Ok(()))
@@ -703,6 +708,16 @@ impl Volume {
         // A new index block is logged as a plain write of its bytes.
         let new_block = code == op::NONRESIDENT_VALUE && at == 0 && data.starts_with(b"INDX");
         if kind == Kind::Bytes && !new_block {
+            // Bytes written as they are would leave a protected structure without its update
+            // sequence: a whole `FILE` record, or part of one or of an index block, is not
+            // something this was measured on.
+            if code == op::NONRESIDENT_VALUE {
+                let start = step!(target.read(&self.overlay, 0, 4)?);
+                let inside = at > 0 && at < self.block && (start == b"INDX" || start == b"FILE");
+                if inside || data.starts_with(b"FILE") || data.starts_with(b"INDX") {
+                    return Ok(Err("a plain write changes a protected structure"));
+                }
+            }
             step!(target.write(&mut self.overlay, at, data)?);
             return Ok(Ok(true));
         }
@@ -765,6 +780,8 @@ pub fn replay(
         record: usize::try_from(geo.record_size).unwrap_or(usize::MAX),
         block: usize::try_from(geo.index_block_size).unwrap_or(usize::MAX),
     };
+    let limit = (log.restart.file_size / 64).clamp(MIN_SECTORS, MAX_SECTORS);
+    v.overlay.limit = usize::try_from(limit).unwrap_or(0);
     if v.record > 1 << 16 || v.block > 1 << 20 {
         return Ok(Err("records or index blocks are too large to replay"));
     }
@@ -838,19 +855,31 @@ mod tests {
 
     use super::*;
     use crate::{Ntfs, lfs};
+    use atlas_fs_core::error::Error;
     use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, NodeId, NodeKind, Stream};
-    use atlas_fs_core::io::block::MemSource;
+    use atlas_fs_core::io::block::{MemTarget, Slice};
+    use atlas_fs_core::io::file::FileSource;
 
-    /// The bytes of the NTFS partition in the raw disk (or fixed VHD) image at `path`.
+    /// The NTFS partition in the raw disk (or fixed VHD) image at `path`.
     fn partition(path: &Path) -> Option<Arc<dyn BlockSource>> {
-        let file = std::fs::read(path).ok()?;
-        let at = (0..file.len().min(16 << 20) / 512)
+        let file: Arc<dyn BlockSource> = Arc::new(FileSource::open(path).ok()?);
+        let mut head = vec![0u8; usize::try_from(file.len().min(16 << 20)).ok()?];
+        file.read_at(0, &mut head).ok()?;
+        let at = (0..head.len() / 512)
             .map(|i| i * 512)
-            .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))?;
-        let sectors = u64::from_le_bytes(file[at + 0x28..at + 0x30].try_into().ok()?);
-        let len = usize::try_from((sectors + 1) * 512).ok()?;
-        let part = file.get(at..at.checked_add(len)?)?.to_vec();
-        Some(Arc::new(MemSource::new(part)))
+            .find(|&o| head.get(o + 3..o + 11) == Some(b"NTFS    "))?;
+        let sectors = u64::from_le_bytes(head.get(at + 0x28..at + 0x30)?.try_into().ok()?);
+        let slice = Slice::new(file, at as u64, (sectors + 1) * 512).ok()?;
+        Some(Arc::new(slice))
+    }
+
+    /// What the crate's checker says of the volume, as it is.
+    fn findings(volume: Arc<dyn BlockSource>) -> std::collections::BTreeSet<String> {
+        crate::check::check(volume)
+            .problems
+            .into_iter()
+            .map(|p| format!("{:?}: {}", p.kind, p.text))
+            .collect()
     }
 
     /// Every path under the root with its size and contents (a folder has none); what
@@ -875,7 +904,12 @@ mod tests {
                 out.insert(format!("{path}\\?"), format!("listing: {e}"));
             }
             for (name, node, kind) in entries {
+                // A name that is listed is also found through the index.
+                let found = fs.lookup(dir, &name);
                 let path = format!("{path}\\{name}");
+                if !matches!(found, Ok(Some(n)) if n == node) {
+                    out.insert(format!("{path} (lookup)"), format!("{found:?}"));
+                }
                 if path.starts_with("\\System Volume Information") {
                     continue;
                 }
@@ -944,9 +978,11 @@ mod tests {
             let started = std::time::Instant::now();
             let fs = crate::mount(Arc::clone(&raw));
             println!("  mount {:?}, without the log {plain:?}", started.elapsed());
-            let windows = partition(&dirty.with_extension("replayed.vhd"))
-                .and_then(|p| crate::mount_raw(p).ok());
-            let (Ok(before), Ok(fs), Some(windows)) = (before, fs, windows) else {
+            let windows_raw = partition(&dirty.with_extension("replayed.vhd"));
+            let windows = windows_raw.clone().and_then(|p| crate::mount_raw(p).ok());
+            let (Ok(before), Ok(fs), Some(windows), Some(windows_raw)) =
+                (before, fs, windows, windows_raw)
+            else {
                 println!("  does not mount");
                 continue;
             };
@@ -963,6 +999,27 @@ mod tests {
             for d in now.iter().take(12) {
                 println!("    {d}");
             }
+            if let Ok(rs) = before.ctx().load(2).map(|n| n.data)
+                && let Some(data) = rs
+                && let Ok(Ok(log)) = lfs::read(&*data.source())
+                && let Ok(Ok(done)) = replay(Arc::clone(&raw), before.geometry(), &log)
+            {
+                let sectors = done.overlay.changed_sectors();
+                let ours = findings(Arc::new(done.overlay));
+                let theirs = findings(Arc::clone(&windows_raw));
+                println!(
+                    "  {sectors} sectors changed; checker findings: {} unreplayed, {} replayed, {} Windows",
+                    findings(Arc::clone(&raw)).len(),
+                    ours.len(),
+                    theirs.len()
+                );
+                for f in ours.symmetric_difference(&theirs).take(8) {
+                    println!(
+                        "    only {}: {f}",
+                        if ours.contains(f) { "here" } else { "Windows" }
+                    );
+                }
+            }
             // Which opcodes the log holds, to see what a snapshot exercised.
             if let Ok(Some(data)) = before.ctx().load(2).map(|n| n.data)
                 && let Ok(Ok(log)) = lfs::read(&*data.source())
@@ -974,5 +1031,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Y5 N1: a volume Windows left dirty is read through the replay and never written.
+    #[test]
+    #[ignore = "needs the Windows-made dirty images: set Y5_N1_SNAPS"]
+    fn windows_dirty_volumes_are_refused_for_writing() {
+        let Ok(dir) = std::env::var("Y5_N1_SNAPS") else {
+            return;
+        };
+        let mut seen = 0;
+        for i in 1..=12 {
+            let Some(raw) = partition(&Path::new(&dir).join(format!("snap-{i}.img"))) else {
+                continue;
+            };
+            let fs = crate::mount(Arc::clone(&raw)).unwrap();
+            assert!(
+                matches!(fs.log_status(), crate::LogStatus::Replayed { .. }),
+                "snap {i}: {:?}",
+                fs.log_status()
+            );
+            assert!(
+                matches!(fs.check_writable(), Err(Error::ReadOnly { .. })),
+                "snap {i}"
+            );
+            let mut bytes = vec![0u8; usize::try_from(raw.len()).unwrap()];
+            raw.read_at(0, &mut bytes).unwrap();
+            let target = Arc::new(MemTarget::new(bytes.clone()));
+            assert!(
+                matches!(
+                    crate::write::engine::mount_writable(target.clone(), Default::default()),
+                    Err(Error::ReadOnly { .. })
+                ),
+                "snap {i}"
+            );
+            assert!(
+                target.snapshot() == bytes,
+                "snap {i}: something was written"
+            );
+            seen += 1;
+        }
+        assert!(seen > 0, "no image found");
     }
 }
