@@ -54,6 +54,11 @@ fn write_fuzz_seeds() {
         )
         .expect("write security seed");
     }
+    let log_dir = Path::new(&root).join("ntfs_log");
+    fs::create_dir_all(&log_dir).expect("create seed directory");
+    for (name, seed) in super::lfs_tests::seeds() {
+        fs::write(log_dir.join(name), &seed).expect("write log seed");
+    }
 }
 
 /// Every seed fits the run's input limit, mounts and lists its root, so the

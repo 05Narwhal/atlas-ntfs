@@ -22,7 +22,9 @@ const NTFS_READ: &[Cell] = &[
         "raw security descriptors through FileSystem::security; not interpreted (lane N audits)",
     ),
     Cell::new(F::Encryption, L::NotSupported).note("EFS files report Unsupported"),
-    Cell::new(F::Journal, L::NotSupported).note("$LogFile is not replayed (lane N, P1)"),
+    Cell::new(F::Journal, L::Partial)
+        .proof("test:finished_changes_are_redone_and_unfinished_ones_taken_back")
+        .note("an unclean $LogFile is replayed in memory: six crash images made by Windows 11 match its own recovery file for file; a version 1.1 log or an operation not measured is not replayed and Ntfs::log_status says so"),
 ];
 
 const NTFS_WRITE: &[Cell] = &[
@@ -34,7 +36,7 @@ const NTFS_WRITE: &[Cell] = &[
         Cell::new(F::CrashSafety, L::Partial).proof("release:NTFS").note("25 cuts on a Windows-made base: chkdsk clean on 9, the other 16 clean after chkdsk /f /x (the $MFTMirr lags the $MFT)"),
         Cell::new(F::Acls, L::Partial).note("set_security exists; the audit decides which operations keep descriptors right (lane N)"),
         Cell::new(F::AltStreams, L::Partial).note("lane N audits create and remove of streams"),
-        Cell::new(F::Journal, L::NotSupported).note("$LogFile is not written (lane N)"),
+        Cell::new(F::Journal, L::NotSupported).note("the writer adds no $LogFile records: it refuses an unclean log or hibernation and marks the volume dirty while it writes"),
         Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
         Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
 ];

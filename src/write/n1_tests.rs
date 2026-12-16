@@ -57,13 +57,20 @@ fn the_write_mount_refuses_every_form_of_a_log_windows_did_not_close() {
             ..Fixture::default()
         })
         .expect("a log Windows did not close is refused for writing");
-        assert!(why.contains("did not shut this volume down cleanly"), "{why}");
+        assert!(
+            why.contains("did not shut this volume down cleanly"),
+            "{why}"
+        );
     }
 }
 
 #[test]
 fn the_write_mount_takes_a_clean_log_in_both_forms() {
-    for log in [clean_log(), vec![0xFF; 16 * CLUSTER], log_with((9, 0, 2), (5, 0, 0))] {
+    for log in [
+        clean_log(),
+        vec![0xFF; 16 * CLUSTER],
+        log_with((9, 0, 2), (5, 0, 0)),
+    ] {
         assert_eq!(
             write_mount_verdict(&Fixture {
                 log,
@@ -124,7 +131,11 @@ fn every_cut_is_refused_for_writing_or_untouched() {
             left: AtomicI64::new(left),
             writes: AtomicI64::new(0),
         });
-        (mount_writable(cut.clone(), opts()).expect("mounts"), cut, mem)
+        (
+            mount_writable(cut.clone(), opts()).expect("mounts"),
+            cut,
+            mem,
+        )
     };
     let (fs, cut, _) = fresh(i64::MAX / 2);
     assert!(op(&fs), "the uncut run succeeds");
@@ -139,7 +150,8 @@ fn every_cut_is_refused_for_writing_or_untouched() {
     for n in 0..total {
         let (fs, _, mem) = fresh(n);
         // `put` panics on a failed create: run the operation the way the cut tests do.
-        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&fs))).unwrap_or(false);
+        let ok =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&fs))).unwrap_or(false);
         assert!(!ok, "cut {n} of {total} made the operation fail");
         let after = mem.snapshot();
         assert_eq!(
@@ -151,8 +163,14 @@ fn every_cut_is_refused_for_writing_or_untouched() {
             Err(Error::ReadOnly { .. }) => refused += 1,
             Err(other) => panic!("cut {n}: not a refusal: {other}"),
             // Mounting is allowed only for an image no write reached.
-            Ok(_) => assert_eq!(after, original, "cut {n} mounts for writing but changed bytes"),
+            Ok(_) => assert_eq!(
+                after, original,
+                "cut {n} mounts for writing but changed bytes"
+            ),
         }
     }
-    assert!(refused > 0, "no cut was refused: the dirty bit is never seen");
+    assert!(
+        refused > 0,
+        "no cut was refused: the dirty bit is never seen"
+    );
 }

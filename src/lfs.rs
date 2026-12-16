@@ -27,6 +27,8 @@ const STRUCTURE: &str = "NTFS $LogFile";
 const MAX_RECORDS: usize = 1 << 22;
 /// Most pages one record may span.
 const MAX_SPAN_PAGES: usize = 64;
+/// Most client data one record carries.
+const MAX_RECORD_DATA: usize = 1 << 20;
 /// Largest log file read (bytes).
 const MAX_LOG: u64 = 1 << 31;
 /// A record header, and the page header the data starts after.
@@ -86,7 +88,11 @@ impl LogRecord {
         let redo_at = usize::from(g16(4)?);
         let undo_at = usize::from(g16(8)?);
         let count = usize::from(g16(0xE)?);
+        // Windows leaves out data that is all zero: the record ends where it would start.
         let slice = |at: usize, len: usize| {
+            if len > 0 && at >= d.len() && len <= MAX_RECORD_DATA {
+                return Ok(vec![0; len]);
+            }
             let end = at.checked_add(len).ok_or("operation data overflows")?;
             d.get(at..end)
                 .map(<[u8]>::to_vec)
@@ -118,6 +124,8 @@ impl LogRecord {
 /// The log's geometry and its one client, from the newer restart page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restart {
+    /// `(major, minor)`: 1.1 or 2.0.
+    pub version: (u16, u16),
     pub system_page: u32,
     pub log_page: u32,
     pub seq_bits: u32,
@@ -164,8 +172,10 @@ impl Log {
             }
             txns.insert(rec.transaction);
             if let Ok(op) = rec.ntfs_op() {
-                *r.redo_ops.entry(op.redo_op).or_default() += 1;
-                *r.undo_ops.entry(op.undo_op).or_default() += 1;
+                let count = r.redo_ops.entry(op.redo_op).or_default();
+                *count = count.saturating_add(1);
+                let count = r.undo_ops.entry(op.undo_op).or_default();
+                *count = count.saturating_add(1);
             }
         }
         r.transactions = txns.len();
@@ -176,7 +186,7 @@ impl Log {
 /// Reads the newer valid restart page.
 fn read_restart(log: &dyn BlockSource) -> Result<std::result::Result<Restart, Unreadable>> {
     let len = log.len();
-    if len < 0x4000 || len > MAX_LOG {
+    if !(0x4000..=MAX_LOG).contains(&len) {
         return Ok(Err("log file has an unusable size"));
     }
     let mut head = [0u8; 0x20];
@@ -202,11 +212,7 @@ fn read_restart(log: &dyn BlockSource) -> Result<std::result::Result<Restart, Un
     Ok(best.map(|(_, r)| r).ok_or(why))
 }
 
-fn parse_restart(
-    page: &mut [u8],
-    sps: u32,
-    len: u64,
-) -> std::result::Result<Restart, Unreadable> {
+fn parse_restart(page: &mut [u8], sps: u32, len: u64) -> std::result::Result<Restart, Unreadable> {
     if page.get(..4) != Some(b"RSTR") && page.get(..4) != Some(b"CHKD") {
         return Err("restart page has no RSTR or CHKD signature");
     }
@@ -250,6 +256,10 @@ fn parse_restart(
         ))
     };
     Ok(Restart {
+        version: (
+            u16_at(page, 0x1C).map_err(t)?,
+            u16_at(page, 0x1A).map_err(t)?,
+        ),
         system_page: sps,
         log_page,
         seq_bits,
@@ -270,181 +280,295 @@ impl Restart {
     }
 }
 
-/// The page header fields the walk uses.
-struct PageHead {
-    last_lsn: u64,
-    last_end_lsn: u64,
-    flags: u32,
+/// Ring pages start after the two restart pages and the tail copies: 32 of them in a version
+/// 2.0 log (measured on logs Windows 11 left dirty, Y5 N1). A version 1.1 log is not replayed:
+/// no dirty one has been measured.
+const TAIL_PAGES_2_0: usize = 32;
+/// Largest log read into memory for a replay (NTFS logs are 2 to 64 MiB).
+const MAX_REPLAY_LOG: usize = 1 << 28;
+
+fn align8(n: usize) -> usize {
+    n.saturating_add(7) & !7
 }
 
-fn page_head(log: &dyn BlockSource, rs: &Restart, index: u64) -> Result<Option<PageHead>> {
-    let at = index.saturating_mul(u64::from(rs.log_page));
-    let mut h = [0u8; PAGE_HEADER];
-    log.read_at(at, &mut h)?;
-    if &h[..4] != b"RCRD" {
-        return Ok(None);
-    }
-    Ok(Some(PageHead {
-        last_lsn: u64_at(&h, 8)?,
-        flags: u32_at(&h, 0x10)?,
-        last_end_lsn: u64_at(&h, 0x20)?,
-    }))
+/// The log's record pages, each read from its ring place or from a newer tail copy. Windows
+/// writes the page it is filling into the tail area first and to its place later.
+struct Pages<'a> {
+    rs: &'a Restart,
+    /// The first ring page, as a page number.
+    first: usize,
+    /// Bytes of one page.
+    size: usize,
+    /// The whole log, read once, with the fixups of its record pages applied.
+    data: Vec<u8>,
+    /// Which pages are intact record pages.
+    intact: Vec<bool>,
+    /// Ring pages a tail copy is newer than: page number to the copy's page number.
+    newer: BTreeMap<usize, usize>,
+    /// The highest `last_end_lsn` of any page as it is read.
+    highest_end: u64,
 }
 
-/// Reads the page at `at` whole, with its fixups applied.
-fn read_page(
-    log: &dyn BlockSource,
-    rs: &Restart,
-    at: u64,
-) -> Result<std::result::Result<Vec<u8>, Unreadable>> {
-    let mut page = vec![0u8; usize::try_from(rs.log_page).unwrap_or(4096)];
-    log.read_at(at, &mut page)?;
-    if page.get(..4) != Some(b"RCRD") {
-        return Ok(Err("a record page has no RCRD signature"));
-    }
-    Ok(apply_fixups(&mut page, 0x28, STRUCTURE, Location::Byte(at))
-        .map(|()| page)
-        .map_err(|_| "a record page fails its update sequence check"))
-}
-
-/// Reads the record whose header is at byte `off`, following it onto the next pages when it
-/// spans them.
-fn read_record(
-    log: &dyn BlockSource,
-    rs: &Restart,
-    lsn: u64,
-    off: u64,
-) -> Result<std::result::Result<LogRecord, Unreadable>> {
-    let lp = u64::from(rs.log_page);
-    let page_at = off - off % lp;
-    let in_page = usize::try_from(off - page_at).unwrap_or(usize::MAX);
-    if in_page < PAGE_HEADER || in_page.saturating_add(RECORD_HEADER) > usize::try_from(lp).unwrap_or(0) {
-        return Ok(Err("a record header is outside its page"));
-    }
-    let page = match read_page(log, rs, page_at)? {
-        Ok(p) => p,
-        Err(e) => return Ok(Err(e)),
-    };
-    let t = |_| "record header is truncated";
-    let h = in_page;
-    let (this, prev, undo_next) = (
-        u64_at(&page, h).map_err(t),
-        u64_at(&page, h + 8).map_err(t),
-        u64_at(&page, h + 0x10).map_err(t),
-    );
-    let (Ok(this), Ok(prev), Ok(undo_next)) = (this, prev, undo_next) else {
-        return Ok(Err("record header is truncated"));
-    };
-    if this != lsn {
-        return Ok(Err("a record's LSN is not the one its position names"));
-    }
-    let hdr = |o: usize| u32_at(&page, h + o).map_err(t);
-    let (Ok(dlen), Ok(kind), Ok(txn)) = (hdr(0x18), hdr(0x20), hdr(0x24)) else {
-        return Ok(Err("record header is truncated"));
-    };
-    let (Ok(cseq), Ok(cidx), Ok(flags)) = (
-        u16_at(&page, h + 0x1C).map_err(t),
-        u16_at(&page, h + 0x1E).map_err(t),
-        u16_at(&page, h + 0x28).map_err(t),
-    ) else {
-        return Ok(Err("record header is truncated"));
-    };
-    let dlen = usize::try_from(dlen).unwrap_or(usize::MAX);
-    if dlen > 1 << 20 {
-        return Ok(Err("a record's data is larger than any log record"));
-    }
-    let mut data = Vec::with_capacity(dlen);
-    let first = page.len().saturating_sub(h + RECORD_HEADER).min(dlen);
-    data.extend_from_slice(&page[h + RECORD_HEADER..h + RECORD_HEADER + first]);
-    let mut at = page_at;
-    let mut spans = 0;
-    while data.len() < dlen {
-        spans += 1;
-        if spans > MAX_SPAN_PAGES {
-            return Ok(Err("a record spans too many pages"));
+impl<'a> Pages<'a> {
+    /// The bytes of page `page` of the file, when it is an intact record page.
+    fn raw(&self, page: usize) -> Option<&[u8]> {
+        if !self.intact.get(page).copied().unwrap_or(false) {
+            return None;
         }
-        at = at.saturating_add(lp);
-        if at >= rs.file_size {
-            at = u64::from(rs.system_page) * 2; // the ring wraps to its first record page
+        let at = page.checked_mul(self.size)?;
+        self.data.get(at..at.checked_add(self.size)?)
+    }
+
+    /// The ring page number `page`, from its place or from a newer tail copy.
+    fn get(&self, page: usize) -> Option<&[u8]> {
+        self.raw(self.newer.get(&page).copied().unwrap_or(page))
+    }
+
+    fn end_of(&self, page: usize) -> Option<u64> {
+        u64_at(self.raw(page)?, 0x20).ok()
+    }
+
+    /// Takes the copy in page `copy` for ring page `home` when it is newer than what is there.
+    fn place(&mut self, home: usize, end: u64, copy: usize) {
+        let have = self.get(home).and_then(|p| u64_at(p, 0x20).ok());
+        if home >= self.first && home < self.intact.len() && have.is_none_or(|h| end > h) {
+            self.newer.insert(home, copy);
         }
-        let next = match read_page(log, rs, at)? {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(e)),
+    }
+
+    /// The page number and offset in it of the record an LSN names.
+    fn position(&self, lsn: u64) -> Option<(usize, usize)> {
+        let off = usize::try_from(self.rs.offset_of(lsn)?).ok()?;
+        Some((off.checked_div(self.size)?, off.checked_rem(self.size)?))
+    }
+
+    fn open(
+        log: &dyn BlockSource,
+        rs: &'a Restart,
+    ) -> Result<std::result::Result<Self, Unreadable>> {
+        const SIZE: Unreadable = "log file is too large to replay";
+        let (Ok(size), Ok(len), Ok(system)) = (
+            usize::try_from(rs.log_page),
+            usize::try_from(rs.file_size),
+            usize::try_from(rs.system_page),
+        ) else {
+            return Ok(Err(SIZE));
         };
-        let take = (dlen - data.len()).min(next.len().saturating_sub(PAGE_HEADER));
-        data.extend_from_slice(&next[PAGE_HEADER..PAGE_HEADER + take]);
+        let restart = system.saturating_mul(2).checked_div(size).unwrap_or(0);
+        let first = restart.saturating_add(TAIL_PAGES_2_0);
+        let pages = len.checked_div(size).unwrap_or(0);
+        if first >= pages {
+            return Ok(Err("log file is too small for its tail pages"));
+        }
+        let mut data = Vec::new();
+        if len > MAX_REPLAY_LOG || data.try_reserve_exact(len).is_err() {
+            return Ok(Err(SIZE));
+        }
+        data.resize(len, 0);
+        for (i, chunk) in data.chunks_mut(1 << 20).enumerate() {
+            log.read_bulk(
+                u64::try_from(i).unwrap_or(u64::MAX).saturating_mul(1 << 20),
+                chunk,
+            )?;
+        }
+        let intact = data
+            .chunks_exact_mut(size)
+            .enumerate()
+            .map(|(p, page)| {
+                let at = Location::Byte(u64::try_from(p.saturating_mul(size)).unwrap_or(0));
+                page.starts_with(b"RCRD") && apply_fixups(page, 0x28, STRUCTURE, at).is_ok()
+            })
+            .collect();
+        let mut this = Self {
+            rs,
+            first,
+            size,
+            data,
+            intact,
+            newer: BTreeMap::new(),
+            highest_end: 0,
+        };
+        // Where each tail copy belongs. A copy holding the header of its own `last_end_lsn`
+        // is the page that header names. One that does not holds the end of a record that
+        // started on an earlier page, which that record's header (read in a second pass, once
+        // the first copies are in place) says.
+        let mut continued = Vec::new();
+        for copy in restart..first {
+            let Some(end) = this.end_of(copy) else {
+                continue;
+            };
+            let Some((page, in_page)) = this.position(end) else {
+                continue;
+            };
+            let here = this.raw(copy).and_then(|p| u64_at(p, in_page).ok());
+            if in_page >= PAGE_HEADER && here == Some(end) {
+                this.place(page, end, copy);
+            } else {
+                continued.push((copy, page, in_page, end));
+            }
+        }
+        for (copy, page, in_page, end) in continued {
+            let Some(header) = this.get(page) else {
+                continue;
+            };
+            if u64_at(header, in_page).ok() != Some(end) {
+                continue;
+            }
+            let Ok(dlen) = u32_at(header, in_page.saturating_add(0x18)) else {
+                continue;
+            };
+            let here = this
+                .size
+                .saturating_sub(in_page)
+                .saturating_sub(RECORD_HEADER);
+            let rest = usize::try_from(dlen).unwrap_or(0).saturating_sub(here);
+            if rest == 0 {
+                continue;
+            }
+            let span = this.size.saturating_sub(PAGE_HEADER).max(1);
+            let mut home = page.saturating_add(rest.div_ceil(span));
+            if home >= pages {
+                home = home.saturating_sub(pages).saturating_add(first);
+            }
+            this.place(home, end, copy);
+        }
+        this.highest_end = (first..pages)
+            .filter_map(|p| u64_at(this.get(p)?, 0x20).ok())
+            .max()
+            .unwrap_or(0);
+        Ok(Ok(this))
     }
-    Ok(Ok(LogRecord {
-        lsn,
-        prev,
-        undo_next,
-        client: (cseq, cidx),
-        kind,
-        transaction: txn,
-        flags,
-        data,
-    }))
+
+    /// The record at `lsn` and the LSN the next one has. `None` when the log holds no such
+    /// record: that is where it ends.
+    fn record(&self, lsn: u64) -> Result<Option<(LogRecord, u64)>> {
+        let lp = self.size;
+        let Some((mut at, h)) = self.position(lsn) else {
+            return Ok(None);
+        };
+        if at < self.first || h < PAGE_HEADER || h.saturating_add(RECORD_HEADER) > lp {
+            return Ok(None);
+        }
+        let Some(page) = self.get(at) else {
+            return Ok(None);
+        };
+        if u64_at(page, h)? != lsn {
+            return Ok(None);
+        }
+        let dlen = usize::try_from(u32_at(page, h.saturating_add(0x18))?).unwrap_or(usize::MAX);
+        if dlen > MAX_RECORD_DATA {
+            return Ok(None);
+        }
+        let mut data = Vec::with_capacity(dlen);
+        let start = h.saturating_add(RECORD_HEADER);
+        let mut end = start.saturating_add(dlen).min(lp);
+        data.extend_from_slice(page.get(start..end).unwrap_or(&[]));
+        let pages = self.intact.len();
+        let mut wrapped = 0u64;
+        let mut spans = 0usize;
+        while data.len() < dlen {
+            spans = spans.saturating_add(1);
+            if spans > MAX_SPAN_PAGES {
+                return Ok(None);
+            }
+            at = at.saturating_add(1);
+            if at >= pages {
+                at = self.first;
+                wrapped = wrapped.saturating_add(1);
+            }
+            let Some(next) = self.get(at) else {
+                return Ok(None);
+            };
+            end = PAGE_HEADER
+                .saturating_add(dlen.saturating_sub(data.len()))
+                .min(lp);
+            data.extend_from_slice(next.get(PAGE_HEADER..end).unwrap_or(&[]));
+        }
+        let rec = LogRecord {
+            lsn,
+            prev: u64_at(page, h.saturating_add(8))?,
+            undo_next: u64_at(page, h.saturating_add(0x10))?,
+            client: (
+                u16_at(page, h.saturating_add(0x1C))?,
+                u16_at(page, h.saturating_add(0x1E))?,
+            ),
+            kind: u32_at(page, h.saturating_add(0x20))?,
+            transaction: u32_at(page, h.saturating_add(0x24))?,
+            flags: u16_at(page, h.saturating_add(0x28))?,
+            data,
+        };
+        // The next record follows, aligned; a header that no longer fits starts the next page.
+        let mut next = align8(end);
+        let mut seq = lsn
+            .checked_shr(64u32.saturating_sub(self.rs.seq_bits))
+            .unwrap_or(0)
+            .saturating_add(wrapped);
+        if lp.saturating_sub(next) < RECORD_HEADER {
+            at = at.saturating_add(1);
+            next = PAGE_HEADER;
+            if at >= pages {
+                at = self.first;
+                seq = seq.saturating_add(1);
+            }
+        }
+        let byte = u64::try_from(at.saturating_mul(lp).saturating_add(next)).unwrap_or(u64::MAX);
+        let next_lsn = seq
+            .checked_shl(64u32.saturating_sub(self.rs.seq_bits))
+            .unwrap_or(0)
+            | (byte / 8);
+        Ok(Some((rec, next_lsn)))
+    }
 }
 
-/// Reads the log: the restart area, then every record from the client's checkpoint to the end
-/// of the log, oldest first. `Ok(Err(reason))` for a log that cannot be followed with certainty.
+/// Reads the log: the restart area, then every record from the client's oldest one to the end
+/// of the log, oldest first. `Ok(Err(reason))` for a log that cannot be followed with
+/// certainty.
 pub fn read(log: &dyn BlockSource) -> Result<std::result::Result<Log, Unreadable>> {
     let rs = match read_restart(log)? {
         Ok(r) => r,
         Err(e) => return Ok(Err(e)),
     };
-    let Some((oldest, _restart_lsn)) = rs.client else {
+    let Some((oldest, restart_lsn)) = rs.client else {
         return Ok(Ok(Log {
             restart: rs,
             records: Vec::new(),
         }));
     };
-    // The newest record: the highest `last_lsn` of any page that holds one.
-    let lp = u64::from(rs.log_page);
-    let first = u64::from(rs.system_page).saturating_mul(2) / lp;
-    let pages = rs.file_size / lp;
-    let mut newest = 0u64;
-    for p in first..pages {
-        if let Some(h) = page_head(log, &rs, p)? {
-            // Flag 0x2: the `last_lsn` field holds the page's file offset instead.
-            if h.flags & 2 == 0 {
-                newest = newest.max(h.last_lsn);
-            }
-            newest = newest.max(h.last_end_lsn);
-        }
+    if rs.version != (2, 0) {
+        return Ok(Err("a version 1.1 log is not replayed"));
     }
-    if newest == 0 {
-        return Ok(Err("the log holds no records but a client has it open"));
+    let pages = match Pages::open(log, &rs)? {
+        Ok(p) => p,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut records = Vec::new();
+    let mut total = 0u64;
+    let mut lsn = oldest;
+    while let Some((rec, next)) = pages.record(lsn)? {
+        total = total.saturating_add(
+            u64::try_from(rec.data.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(0x30),
+        );
+        if records.len() >= MAX_RECORDS || total > rs.file_size {
+            return Ok(Err("the log holds more records than fit in it"));
+        }
+        if next <= lsn {
+            return Ok(Err("log records do not advance"));
+        }
+        records.push(rec);
+        lsn = next;
     }
-    // Walk back from the newest record along `client_previous_lsn` to the checkpoint.
-    let mut chain = Vec::new();
-    let mut lsn = newest;
-    loop {
-        if chain.len() >= MAX_RECORDS {
-            return Ok(Err("the log has more records than any log can"));
-        }
-        let Some(off) = rs.offset_of(lsn) else {
-            return Ok(Err("a record's LSN points outside the log"));
-        };
-        let rec = match read_record(log, &rs, lsn, off)? {
-            Ok(r) => r,
-            Err(e) => return Ok(Err(e)),
-        };
-        let (prev, restart_end) = (rec.prev, rec.kind == RECORD_CLIENT_RESTART && rec.prev == 0);
-        chain.push(rec);
-        // A client restart record (the checkpoint) is not linked to what came before it.
-        if lsn <= oldest || restart_end {
-            break;
-        }
-        if prev == 0 || prev >= lsn {
-            return Ok(Err("the record chain does not reach the client's oldest record"));
-        }
-        lsn = prev;
+    let last = records.last().map_or(0, |r: &LogRecord| r.lsn);
+    if last < restart_lsn {
+        return Ok(Err("the log ends before the client's restart record"));
     }
-    chain.reverse();
+    if pages.highest_end > last {
+        return Ok(Err("the log goes on past a record that cannot be read"));
+    }
     Ok(Ok(Log {
         restart: rs,
-        records: chain,
+        records,
     }))
 }
 
@@ -475,78 +599,10 @@ mod tests {
         }
     }
 
-    /// The log of the NTFS partition in the raw disk image at `path`.
-    fn log_of(path: &std::path::Path) -> Option<Vec<u8>> {
-        let file = std::fs::read(path).ok()?;
-        let at = (0..file.len().min(16 << 20) / 512)
-            .map(|i| i * 512)
-            .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))?;
-        let sectors = u64::from_le_bytes(file[at + 0x28..at + 0x30].try_into().ok()?);
-        let len = usize::try_from((sectors + 1) * 512).ok()?;
-        let part = file.get(at..at.checked_add(len)?)?.to_vec();
-        let fs = crate::mount(std::sync::Arc::new(atlas_fs_core::io::block::MemSource::new(part))).ok()?;
-        let node = fs.ctx().load(2).ok()?;
-        let data = node.data?;
-        let mut out = vec![0u8; usize::try_from(data.len()).ok()?];
-        data.source().read_at(0, &mut out).ok()?;
-        Some(out)
-    }
-
-    /// `Y5_N1_SNAPS=<folder of snap-*.img> cargo test --lib lfs_measure -- --ignored --nocapture`
-    #[test]
-    #[ignore = "needs the Windows-made dirty images: set Y5_N1_SNAPS"]
-    #[allow(clippy::print_stdout)]
-    fn lfs_measure() {
-        let Ok(dir) = std::env::var("Y5_N1_SNAPS") else {
-            return;
-        };
-        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
-        names.sort();
-        for path in names.iter().filter(|p| p.extension().is_some_and(|e| e == "img")) {
-            println!("== {}", path.display());
-            let Some(log) = log_of(path) else {
-                println!("  no log");
-                continue;
-            };
-            println!("  check: {:?}", super::super::write::logfile::check(&Resident(log.clone())).unwrap());
-            let rs = read_restart(&Resident(log.clone())).unwrap();
-            println!("  restart {rs:?}");
-            if let Ok(rs) = &rs {
-                let lp = u64::from(rs.log_page);
-                let mut shown = 0;
-                for p in (u64::from(rs.system_page) * 2 / lp)..rs.file_size / lp {
-                    if let Some(h) = page_head(&Resident(log.clone()), rs, p).unwrap() {
-                        if shown < 4 { println!("  page {p}: last_lsn {:#x} last_end {:#x} flags {:#x}", h.last_lsn, h.last_end_lsn, h.flags); shown += 1; }
-                    }
-                }
-            }
-            if let Ok(rs) = &rs {
-                let src = Resident(log.clone());
-                let mut lsn = rs.current_lsn;
-                for _ in 0..8 {
-                    let Some(off) = rs.offset_of(lsn) else { println!("  lsn {lsn:#x} outside"); break };
-                    match read_record(&src, rs, lsn, off).unwrap() {
-                        Ok(r) => { println!("  walk lsn {:#x} @ {off:#x} prev {:#x} undo_next {:#x} kind {} txn {} flags {} dlen {} client {:?} data {:02x?}", r.lsn, r.prev, r.undo_next, r.kind, r.transaction, r.flags, r.data.len(), r.client, &r.data[..r.data.len().min(112)]); if r.prev == 0 { break } lsn = r.prev; }
-                        Err(e) => { println!("  walk lsn {lsn:#x} @ {off:#x}: {e}"); break }
-                    }
-                }
-            }
-            match read(&Resident(log)).unwrap() {
-                Err(why) => println!("  unreadable: {why}"),
-                Ok(l) => {
-                    println!("  {:?}", l.restart);
-                    println!("  {:?}", l.report());
-                    for r in l.records.iter().rev().take(6) {
-                        println!("  lsn {:#x} prev {:#x} kind {} txn {} len {} {:?}", r.lsn, r.prev, r.kind, r.transaction, r.data.len(), r.ntfs_op().map(|o| (o.redo_op, o.undo_op, o.redo.len(), o.undo.len())));
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn lsn_to_offset_rejects_what_is_outside_the_log() {
         let rs = Restart {
+            version: (2, 0),
             system_page: 4096,
             log_page: 4096,
             seq_bits: 40,

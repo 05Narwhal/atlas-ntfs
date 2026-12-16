@@ -40,3 +40,10 @@ path = "fuzz_targets/ntfs_write.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ntfs_log"
+path = "fuzz_targets/ntfs_log.rs"
+test = false
+doc = false
+bench = false

@@ -31,8 +31,8 @@ use crate::boot::Geometry;
 use crate::le::other;
 use crate::node::RawBody;
 
+use crate::Ntfs;
 use crate::runs::Run;
-use crate::{Ntfs, mount};
 use atlas_fs_core::error::{Error, Location, Result};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
@@ -624,7 +624,7 @@ impl Vol {
     /// Brings the reader up to date with what was written.
     fn refresh(&mut self, reader: &mut Ntfs) -> Result<()> {
         if self.mft_grew {
-            *reader = mount(reader.source.clone())?;
+            *reader = crate::mount_raw(reader.source.clone())?;
         } else {
             let free = self.clusters.free_clusters()?;
             reader.info.free_bytes = Some(free.saturating_mul(self.cs));
@@ -648,7 +648,7 @@ const _: () = {
 /// refusal of [`super::volume::preflight`]. Nothing is written by the mount.
 pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<NtfsWrite> {
     let source: Arc<dyn BlockSource> = target.clone();
-    let reader = mount(source)?;
+    let reader = crate::mount_raw(source)?;
     match &opts.under_bitlocker {
         Some(reserved) => reader.check_writable_under_bitlocker(reserved)?,
         None => reader.check_writable()?,

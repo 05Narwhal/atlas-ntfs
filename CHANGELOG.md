@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `mount` replays a `$LogFile` that Windows did not close (LFS 2.0), in memory: nothing is written. `Ntfs::log_status` says whether the log was clean, replayed, or could not be replayed and why. New modules `lfs` (reading the log) and `replay`.
+- `Ntfs::check_writable` refuses a volume read through a replay.
+
 ## 26.1.1-a
 
 - Licence: MPL-2.0. The releases up to 26.0.x were published under MIT OR Apache-2.0 and keep that licence; the version moves to 26.1.1-a so the new licence is on crates.io.

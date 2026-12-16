@@ -107,11 +107,14 @@ mod fuzz_seeds;
 pub mod index;
 pub mod le;
 pub mod lfs;
+#[cfg(test)]
+mod lfs_tests;
 pub mod lznt1;
 pub mod node;
 pub mod record;
 pub mod recycle;
 pub mod reparse;
+pub mod replay;
 pub mod runs;
 pub mod security;
 #[cfg(test)]
@@ -154,6 +157,8 @@ const FIRST_USER_RECORD: u64 = 16;
 /// `$Volume`, `$Bitmap` and `$UpCase`.
 const VOLUME_RECORD: u64 = 3;
 const BITMAP_RECORD: u64 = 6;
+/// The MFT record of `$LogFile`.
+const LOG_FILE_RECORD: u64 = 2;
 const UPCASE_RECORD: u64 = 10;
 /// The file attribute bit EFS sets.
 const ATTR_ENCRYPTED: u32 = 0x4000;
@@ -167,6 +172,25 @@ pub struct Ntfs {
     info: VolumeInfo,
     /// `$Secure`, opened on the first security query, and the descriptors read.
     secure: Mutex<security::Cache>,
+    log: LogStatus,
+}
+
+/// What `$LogFile` said when the volume was mounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogStatus {
+    /// Windows closed the log: there is nothing to replay.
+    Clean,
+    /// Windows did not close the log, and it was replayed in memory: what is read is the
+    /// volume as Windows would find it after its own recovery. Nothing was written.
+    Replayed {
+        /// Logged changes applied.
+        redone: usize,
+        /// Changes of unfinished operations taken back.
+        undone: usize,
+    },
+    /// Windows did not close the log and it could not be replayed (the reason): what is read
+    /// is the volume as it is on disk, and recent changes may be missing or half there.
+    NotReplayed(&'static str),
 }
 
 const _: () = {
@@ -202,11 +226,55 @@ fn try_mft(source: &Arc<dyn BlockSource>, geo: &Geometry, lcn: u64) -> Result<Ar
     }
 }
 
-/// Mounts the NTFS volume in `source`.
+/// Mounts the NTFS volume in `source`. A volume whose `$LogFile` Windows did not close is
+/// read through an in-memory replay of the log ([`Ntfs::log_status`] says which); nothing is
+/// ever written by a mount.
 ///
 /// Fails when the boot sector is not a valid NTFS boot sector or neither
 /// `$MFT` nor its mirror's copy of record 0 is usable.
 pub fn mount(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
+    let mut fs = mount_raw(Arc::clone(&source))?;
+    fs.log = match replay_log(&fs) {
+        Ok(Ok(None)) => LogStatus::Clean,
+        Ok(Ok(Some(done))) => {
+            let (redone, undone) = (done.redone, done.undone);
+            match mount_raw(Arc::new(done.overlay)) {
+                Ok(mut replayed) => {
+                    replayed.log = LogStatus::Replayed { redone, undone };
+                    return Ok(replayed);
+                }
+                Err(_) => LogStatus::NotReplayed("the replayed volume does not mount"),
+            }
+        }
+        Ok(Err(why)) => LogStatus::NotReplayed(why),
+        Err(_) => LogStatus::NotReplayed("the log cannot be read"),
+    };
+    Ok(fs)
+}
+
+/// The replay of the log of `fs`, or `None` when the log needs none.
+fn replay_log(fs: &Ntfs) -> Result<std::result::Result<Option<replay::Replayed>, lfs::Unreadable>> {
+    let Some(data) = fs.ctx().load(LOG_FILE_RECORD)?.data else {
+        return Ok(Err("the volume has no log"));
+    };
+    let log = data.source();
+    let mut head = [0u8; 4];
+    if log.len() >= 4 {
+        log.read_at(0, &mut head)?;
+    }
+    // A reset log (all 0xFF) and a closed one need nothing.
+    if head == [0xFF; 4] || write::logfile::check(&*log)?.is_clean() {
+        return Ok(Ok(None));
+    }
+    let read = match lfs::read(&*log)? {
+        Ok(l) => l,
+        Err(why) => return Ok(Err(why)),
+    };
+    Ok(replay::replay(Arc::clone(&fs.source), &fs.geo, &read)?.map(Some))
+}
+
+/// [`mount`] without looking at the log: the writer's, which refuses a log that is not clean.
+pub(crate) fn mount_raw(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
     let mut sector = [0u8; boot::BOOT_LEN];
     let have = usize::try_from(source.len()).map_or(sector.len(), |l| l.min(sector.len()));
     if let Some(dst) = sector.get_mut(..have) {
@@ -242,6 +310,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
         upcase: Arc::new(Upcase::fallback()),
         info: VolumeInfo::new(""),
         secure: Mutex::new(security::Cache::default()),
+        log: LogStatus::Clean,
     };
     fs.upcase = Arc::new(fs.load_upcase());
     fs.info = fs.volume_info();
@@ -253,6 +322,11 @@ fn corrupt_dir(what: &'static str, dir: u64) -> Error {
 }
 
 impl Ntfs {
+    /// What `$LogFile` said at the mount.
+    pub fn log_status(&self) -> LogStatus {
+        self.log
+    }
+
     /// The geometry the boot sector gave.
     pub fn geometry(&self) -> &Geometry {
         &self.geo

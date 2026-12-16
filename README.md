@@ -14,6 +14,7 @@
 - **Alternate data streams** as extended attributes, named as on Windows (for example `Zone.Identifier`).
 - **Symbolic links and junctions** reported as stored targets and never followed; other reparse points leave the file as it is.
 - Hard links are several index entries naming one record, so they are one node.
+- A **`$LogFile` Windows did not close is replayed in memory** (LFS 2.0, as Windows 10 and 11 log): redo, then undo of what was never finished. Nothing is written; `Ntfs::log_status` says what happened.
 
 ## Quick start
 
@@ -44,15 +45,15 @@ Sizes and dates in a listing come from the folder's index entry, like Windows' o
 
 ## Limits
 
-Read-only: there is no writer. EFS-encrypted files report `Unsupported`.
+The writer adds no `$LogFile` records and refuses a volume whose log is not clean or that is hibernated. A version 1.1 log, or one holding an operation this crate does not know, is not replayed (the volume is then read as it is). EFS-encrypted files report `Unsupported`.
 
 ## Safety and robustness
 
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
-- **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
+- **Writing is explicit.** `mount` never writes; only `write::engine::mount_writable` does, after its checks.
+- **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the parsers, the writer and the log replay on arbitrary bytes.
 
 ## Install
 
@@ -117,7 +118,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Hard links | implemented | - |
 | ACLs | partial: raw security descriptors through FileSystem::security; not interpreted (lane N audits) | partial: set_security exists; the audit decides which operations keep descriptors right (lane N) |
 | Encryption | not supported: EFS files report Unsupported | - |
-| Journal | not supported: $LogFile is not replayed (lane N, P1) | not supported: $LogFile is not written (lane N) |
+| Journal | partial (`test:finished_changes_are_redone_and_unfinished_ones_taken_back`): an unclean $LogFile is replayed in memory: six crash images made by Windows 11 match its own recovery file for file; a version 1.1 log or an operation not measured is not replayed and Ntfs::log_status says so | not supported: the writer adds no $LogFile records: it refuses an unclean log or hibernation and marks the volume dirty while it writes |
 | Create | - | real devices (`release:NTFS`): on Windows, proven on a real device (Julian) |
 | Rename and move | - | real devices (`release:NTFS`): on Windows, proven on a real device (Julian) |
 | Remove | - | real devices (`release:NTFS`): on Windows, proven on a real device (Julian) |

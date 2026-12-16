@@ -236,6 +236,10 @@ fn system_files_present(fs: &Ntfs) -> Result<()> {
 }
 
 fn log_is_clean(fs: &Ntfs) -> Result<()> {
+    // A volume read through a replay is one Windows did not close, whatever its log says now.
+    if fs.log_status() != crate::LogStatus::Clean {
+        return Err(refuse(NOT_SHUT_DOWN));
+    }
     let node = damaged(fs.ctx().load(LOG_RECORD), NOT_SHUT_DOWN)?;
     let Some(data) = node.data else {
         return Err(refuse(NOT_SHUT_DOWN));
