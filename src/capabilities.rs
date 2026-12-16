@@ -21,7 +21,9 @@ const NTFS_READ: &[Cell] = &[
     Cell::new(F::Acls, L::RealImages)
         .proof("test:every_node_of_a_windows_made_volume_reads_back_a_valid_descriptor")
         .note("owner, group and every entry of the DACL and SACL are parsed (`security::Descriptor`); every item of a Windows-made volume with ACL folders reads back a valid descriptor, and `$Secure` is checked link by link; Properties shows them"),
-    Cell::new(F::Encryption, L::Partial).note("EFS files and folders are listed and marked (`EntryFlags::ENCRYPTED`); their content is not readable yet (`open` reports Unsupported) and a copy leaves them out"),
+    Cell::new(F::Encryption, L::RealImages)
+        .proof("test:windows_made_efs_files_decrypt_to_the_recorded_hashes")
+        .note("EFS (AES-256) files are listed and marked (`EntryFlags::ENCRYPTED`) and read, with their alternate streams, through a `KeyProvider` (a `.pfx` file with feature `pfx`; the app also uses the Windows certificate store): every file of a Windows-made volume decrypts to the SHA-256 Windows recorded before encrypting; files made with DESX or 3DES, and the data recovery key path, are not read; a copy leaves encrypted files out"),
     Cell::new(F::Journal, L::Partial)
         .proof("test:finished_changes_are_redone_and_unfinished_ones_taken_back")
         .note("an unclean $LogFile is replayed in memory: six crash images Windows 11 made (writers paused during the copy, 2 MiB logs only) match its own recovery file for file; a version 1.1 log or an operation not measured is not replayed and Ntfs::log_status says so"),

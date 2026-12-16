@@ -26,8 +26,10 @@
 //! other reparse points leave the file as it is. Hard links are several
 //! index entries naming one record, so they are one node.
 //!
-//! Not handled here: EFS encryption (`open` fails with `Unsupported`),
-//! the content of files Windows keeps outside the volume (cloud
+//! EFS-encrypted files are read through a key provider ([`efs`], features `efs` and
+//! `pfx`); without one `open` fails with `Unsupported`.
+//!
+//! Not handled here://! the content of files Windows keeps outside the volume (cloud
 //! placeholders, WOF), and writing.
 //!
 //! ```no_run
@@ -102,6 +104,11 @@ pub mod attr;
 pub mod boot;
 pub mod check;
 pub mod compressed;
+pub mod efs;
+#[cfg(test)]
+mod efs_measure;
+#[cfg(feature = "pfx")]
+pub mod efs_pfx;
 #[cfg(test)]
 mod fuzz_seeds;
 pub mod index;
@@ -173,6 +180,8 @@ pub struct Ntfs {
     /// `$Secure`, opened on the first security query, and the descriptors read.
     secure: Mutex<security::Cache>,
     log: LogStatus,
+    /// Where encrypted files get their keys from (shared with the write mount's re-mounts).
+    keys: Arc<Mutex<Option<Arc<dyn efs::KeyProvider>>>>,
 }
 
 /// What `$LogFile` said when the volume was mounted.
@@ -307,6 +316,7 @@ pub(crate) fn mount_raw(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
         info: VolumeInfo::new(""),
         secure: Mutex::new(security::Cache::default()),
         log: LogStatus::Clean,
+        keys: Arc::default(),
     };
     fs.upcase = Arc::new(fs.load_upcase());
     fs.info = fs.volume_info();
@@ -321,6 +331,109 @@ impl Ntfs {
     /// What `$LogFile` said at the mount.
     pub fn log_status(&self) -> LogStatus {
         self.log
+    }
+
+    /// Chooses where encrypted (EFS) files get their keys from; `None` takes it away. Files
+    /// already open keep what they decrypted with.
+    pub fn set_key_provider(&self, provider: Option<Arc<dyn efs::KeyProvider>>) {
+        *self.keys.lock().unwrap_or_else(PoisonError::into_inner) = provider;
+    }
+
+    fn key_provider(&self) -> Option<Arc<dyn efs::KeyProvider>> {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// What an encrypted file's `$EFS` stream says: the certificates that can open it.
+    /// `Ok(None)` for a file that has none.
+    pub fn efs_info(&self, node: NodeId) -> Result<Option<efs::EfsInfo>> {
+        let want: Vec<u8> = "$EFS".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for a in self.ctx().attributes(node.0)? {
+            if a.ty != attr::LOGGED_UTILITY_STREAM || a.name != want {
+                continue;
+            }
+            let value = match a.body {
+                node::RawBody::Resident(v) => v,
+                node::RawBody::NonResident(f) => {
+                    let len = le::to_usize(f.len(), "NTFS $EFS", "length")?;
+                    if len > efs::MAX_STREAM {
+                        return Err(le::limit(
+                            "NTFS $EFS",
+                            Location::Object(node.0),
+                            "stream bytes",
+                            efs::MAX_STREAM as u64,
+                        ));
+                    }
+                    let mut v = vec![0u8; len];
+                    f.read_at(0, &mut v)?;
+                    v
+                }
+            };
+            return efs::parse(&value).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Whether the chosen key provider has a key for this encrypted file: `Ok(None)` for a
+    /// file that is not encrypted.
+    pub fn efs_access(&self, node: NodeId) -> Result<Option<efs::Access>> {
+        let Some(info) = self.efs_info(node)? else {
+            return Ok(None);
+        };
+        let provider = self.key_provider();
+        let key_held = provider
+            .as_deref()
+            .is_some_and(|p| info.entries().any(|e| p.has_key(&e.thumbprint)));
+        Ok(Some(efs::Access {
+            info,
+            provider_set: provider.is_some(),
+            key_held,
+        }))
+    }
+
+    /// A stream's bytes: the decompressed content of a compressed one, the decrypted
+    /// content of an EFS one (the key provider must have its key).
+    fn data_source(&self, number: u64, data: Data) -> Result<Arc<dyn BlockSource>> {
+        if data.flags() & attr::FLAG_ENCRYPTED != 0 {
+            return self.encrypted_source(number, data);
+        }
+        if let Some((file, unit_shift)) = data.compressed() {
+            return Ok(Arc::new(compressed::Compressed::new(file, unit_shift)?));
+        }
+        Ok(data.source())
+    }
+
+    #[cfg(feature = "efs")]
+    fn encrypted_source(&self, number: u64, data: Data) -> Result<Arc<dyn BlockSource>> {
+        let Data::NonResident { file, .. } = data else {
+            return Err(Error::Unsupported(
+                "NTFS encryption (EFS): resident data".into(),
+            ));
+        };
+        if file.len() == 0 {
+            return Ok(Arc::new(Resident(Vec::new())));
+        }
+        let Some(provider) = self.key_provider() else {
+            return Err(Error::Unsupported(efs::NO_PROVIDER.into()));
+        };
+        let info = self.efs_info(NodeId(number))?.ok_or_else(|| {
+            le::other(
+                "NTFS $EFS",
+                Location::Object(number),
+                "an encrypted file without a $EFS stream",
+            )
+        })?;
+        match efs::open_key(&info, &*provider)? {
+            Some(key) => Ok(Arc::new(efs::EfsStream::new(file, &key)?)),
+            None => Err(Error::Unsupported(efs::NO_KEY.into())),
+        }
+    }
+
+    #[cfg(not(feature = "efs"))]
+    fn encrypted_source(&self, _number: u64, _data: Data) -> Result<Arc<dyn BlockSource>> {
+        Err(Error::Unsupported("NTFS encryption (EFS)".into()))
     }
 
     /// The geometry the boot sector gave.
@@ -499,17 +612,6 @@ fn link_target(n: &Node, number: u64) -> Result<Option<String>> {
         Some(value) => reparse::target(value, number),
         None => Ok(None),
     }
-}
-
-/// A stream's bytes: the decompressed content for a compressed one.
-fn data_source(data: Data) -> Result<Arc<dyn BlockSource>> {
-    if data.flags() & attr::FLAG_ENCRYPTED != 0 {
-        return Err(Error::Unsupported("NTFS encryption (EFS)".into()));
-    }
-    if let Some((file, unit_shift)) = data.compressed() {
-        return Ok(Arc::new(compressed::Compressed::new(file, unit_shift)?));
-    }
-    Ok(data.source())
 }
 
 /// Counts the set bits of `bitmap` for clusters `lo..hi`.
@@ -756,9 +858,6 @@ impl FileSystem for Ntfs {
         if stream == Stream::Resource {
             return Err(Error::NoSuchStream { node: node.0 });
         }
-        if n.std.is_some_and(|s| s.attrs & ATTR_ENCRYPTED != 0) {
-            return Err(Error::Unsupported("NTFS encryption (EFS)".into()));
-        }
         // A link gives the stored target path.
         if is_link(&n) {
             let target = link_target(&n, node.0)?.unwrap_or_default();
@@ -767,7 +866,7 @@ impl FileSystem for Ntfs {
         let Some(data) = n.data else {
             return Ok(Arc::new(Resident(Vec::new())));
         };
-        data_source(data)
+        self.data_source(node.0, data)
     }
 
     fn security(&self, node: NodeId) -> Result<Option<Arc<[u8]>>> {
@@ -830,7 +929,7 @@ impl FileSystem for Ntfs {
             .ok()
             .filter(|&s| s <= max)
             .ok_or_else(|| Error::Unsupported("stream is larger than the limit".into()))?;
-        let source = data_source(data)?;
+        let source = self.data_source(node.0, data)?;
         let mut value = vec![0u8; size];
         source.read_at(0, &mut value)?;
         Ok(Some(value))

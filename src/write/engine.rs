@@ -624,7 +624,9 @@ impl Vol {
     /// Brings the reader up to date with what was written.
     fn refresh(&mut self, reader: &mut Ntfs) -> Result<()> {
         if self.mft_grew {
+            let keys = Arc::clone(&reader.keys);
             *reader = crate::mount_raw(reader.source.clone())?;
+            reader.keys = keys;
         } else {
             let free = self.clusters.free_clusters()?;
             reader.info.free_bytes = Some(free.saturating_mul(self.cs));
@@ -665,6 +667,25 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Resul
 impl NtfsWrite {
     pub(crate) fn lock(&self) -> MutexGuard<'_, Vol> {
         self.vol.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Chooses where encrypted (EFS) files get their keys from; see
+    /// [`Ntfs::set_key_provider`]. The choice survives the re-mounts a write causes.
+    pub fn set_key_provider(&self, provider: Option<Arc<dyn crate::efs::KeyProvider>>) {
+        self.read().set_key_provider(provider);
+    }
+
+    /// What an encrypted file's `$EFS` stream says; see [`Ntfs::efs_info`].
+    pub fn efs_info(&self, node: atlas_fs_core::fs::NodeId) -> Result<Option<crate::efs::EfsInfo>> {
+        self.read().efs_info(node)
+    }
+
+    /// Whether the key provider has a key for an encrypted file; see [`Ntfs::efs_access`].
+    pub fn efs_access(
+        &self,
+        node: atlas_fs_core::fs::NodeId,
+    ) -> Result<Option<crate::efs::Access>> {
+        self.read().efs_access(node)
     }
 
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, Ntfs> {

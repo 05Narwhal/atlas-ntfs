@@ -47,3 +47,10 @@ path = "fuzz_targets/ntfs_log.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "efs_parse"
+path = "fuzz_targets/efs_parse.rs"
+test = false
+doc = false
+bench = false

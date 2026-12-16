@@ -54,6 +54,11 @@ fn write_fuzz_seeds() {
         )
         .expect("write security seed");
     }
+    let efs_dir = Path::new(&root).join("efs_parse");
+    fs::create_dir_all(&efs_dir).expect("create seed directory");
+    for (name, seed) in super::efs::tests::seeds() {
+        fs::write(efs_dir.join(name), &seed).expect("write efs seed");
+    }
     let log_dir = Path::new(&root).join("ntfs_log");
     fs::create_dir_all(&log_dir).expect("create seed directory");
     for (name, seed) in super::lfs_tests::seeds() {

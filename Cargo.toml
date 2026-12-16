@@ -15,6 +15,20 @@ authors = ["Julian A. Loy"]
 [dependencies]
 atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core" }
 
+# EFS (Y5 N2b). The `$EFS` parse and the key-provider trait need nothing. `efs` adds the
+# cipher for the file data (AES in CBC mode); `pfx` adds a key provider that opens a
+# `.pfx` file: PKCS#12 reading (p12-keystore, MIT, updated 2026-12) and the RSA private-key
+# operation (rsa 0.10, MIT OR Apache-2.0: 0.10 is the release that fixes RUSTSEC-2023-0071).
+aes = { version = "0.9", optional = true }
+p12-keystore = { version = "0.4", optional = true }
+sha1 = { version = "0.11", optional = true }
+rsa = { version = "0.10", optional = true, features = ["pkcs1v15", "encoding", "std", "getrandom"] }
+
+[features]
+default = []
+efs = ["dep:aes"]
+pfx = ["efs", "dep:p12-keystore", "dep:rsa", "dep:sha1"]
+
 [dev-dependencies]
 # SHA-256 of file content in the tests that read a real image.
 sha2 = { version = "0.11", default-features = false }
