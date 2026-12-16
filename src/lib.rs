@@ -106,6 +106,7 @@ pub mod compressed;
 mod fuzz_seeds;
 pub mod index;
 pub mod le;
+pub mod lfs;
 pub mod lznt1;
 pub mod node;
 pub mod record;
