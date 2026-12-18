@@ -105,7 +105,7 @@ pub mod boot;
 pub mod check;
 pub mod compressed;
 pub mod efs;
-#[cfg(all(test, feature = "pfx"))]
+#[cfg(test)]
 mod efs_measure;
 #[cfg(feature = "pfx")]
 pub mod efs_pfx;

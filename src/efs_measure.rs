@@ -7,6 +7,8 @@
 //! `efs.manifest.tsv` with the SHA-256 of every plaintext taken by Windows before it
 //! encrypted, and the `.pfx` files `tools/y5` made). Every encrypted file is opened with each
 //! key provider and compared with what Windows recorded.
+// Without `pfx` there is no key to open the volume with, so the helpers have no caller.
+#![cfg_attr(not(feature = "pfx"), allow(dead_code, unused_imports))]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
