@@ -346,9 +346,9 @@ impl Ntfs {
             .clone()
     }
 
-    /// What an encrypted file's `$EFS` stream says: the certificates that can open it.
-    /// `Ok(None)` for a file that has none.
-    pub fn efs_info(&self, node: NodeId) -> Result<Option<efs::EfsInfo>> {
+    /// The raw value of a file's `$EFS` stream (wrapped file keys and certificate hashes, no
+    /// secret): `None` for a file that has none.
+    fn efs_raw(&self, node: NodeId) -> Result<Option<Vec<u8>>> {
         let want: Vec<u8> = "$EFS".encode_utf16().flat_map(u16::to_le_bytes).collect();
         for a in self.ctx().attributes(node.0)? {
             if a.ty != attr::LOGGED_UTILITY_STREAM || a.name != want {
@@ -371,9 +371,18 @@ impl Ntfs {
                     v
                 }
             };
-            return efs::parse(&value).map(Some);
+            return Ok(Some(value));
         }
         Ok(None)
+    }
+
+    /// What an encrypted file's `$EFS` stream says: the certificates that can open it.
+    /// `Ok(None)` for a file that has none.
+    pub fn efs_info(&self, node: NodeId) -> Result<Option<efs::EfsInfo>> {
+        match self.efs_raw(node)? {
+            Some(value) => efs::parse(&value).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Whether the chosen key provider has a key for this encrypted file: `Ok(None)` for a
@@ -916,6 +925,17 @@ impl FileSystem for Ntfs {
     }
 
     fn read_xattr(&self, node: NodeId, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
+        // `$EFS` is not a data stream (and is not listed by `xattrs`): asking for it by name
+        // gives the encryption record, which holds only wrapped keys and certificate hashes, so
+        // a caller that holds a `dyn FileSystem` can learn which certificates a file wants
+        // (`efs::parse`) without a new trait item.
+        if name == "$EFS" {
+            return match self.efs_raw(node)? {
+                Some(v) if v.len() <= max => Ok(Some(v)),
+                Some(_) => Err(Error::Unsupported("stream is larger than the limit".into())),
+                None => Ok(None),
+            };
+        }
         let n = self.ctx().load(node.0)?;
         // Stream names compare like file names.
         let want: Vec<u16> = name.encode_utf16().collect();

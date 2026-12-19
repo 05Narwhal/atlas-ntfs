@@ -148,6 +148,17 @@ fn ranged_reads_and_the_refusals() {
     assert_eq!(access.info.users.len(), 1);
     assert_eq!(access.info.users[0].thumbprint.len(), 20);
     assert!(access.info.users[0].name.starts_with("Julian"));
+    // The record is also reachable by name through the trait, for a caller holding a
+    // `dyn FileSystem`; it is not listed as a stream, and a plain file has none.
+    {
+        use atlas_fs_core::fs::FileSystem as _;
+        let raw = fs.read_xattr(big, "$EFS", 1 << 20).unwrap().unwrap();
+        assert_eq!(efs::parse(&raw).unwrap(), access.info);
+        assert!(fs.xattrs(big).unwrap().iter().all(|x| x.name != "$EFS"));
+        assert!(fs.read_xattr(big, "$EFS", 8).is_err());
+        let plain = find(&fs, "plain.txt");
+        assert!(fs.read_xattr(plain, "$EFS", 1 << 20).unwrap().is_none());
+    }
     // The control file is not encrypted: no $EFS.
     assert!(fs.efs_info(find(&fs, "plain.txt")).unwrap().is_none());
     // A key that is not one of the file's: none of the chosen certificates.
