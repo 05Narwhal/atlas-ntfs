@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `FileSystem::file_attributes` (read-only, hidden, system, archive, compressed) and `FileSystem::holes` (the sparse ranges of a file; none for a compressed one), so that a copy of the volume's items can carry them (Y5 N5b).
 - EFS: module `efs` parses a file's `$EFS` stream (`parse`, `EfsInfo`), `KeyProvider` is where a private key is kept (the crate never sees it), and with feature `efs` AES-256 files and their alternate streams are decrypted as they are read (`Ntfs::set_key_provider`, `efs_info`, `efs_access`). Feature `pfx` adds `efs_pfx::PfxKeys`, a provider over a `.pfx` file. Measured on volumes Windows made: every file decrypts to the hash Windows recorded. Fuzz target `efs_parse`. The write mount keeps the provider across its re-mounts.
 
 - `mount` replays a `$LogFile` that Windows did not close (LFS 2.0), in memory: nothing is written. `Ntfs::log_status` says whether the log was clean, replayed, or could not be replayed and why. New modules `lfs` (reading the log) and `replay`.

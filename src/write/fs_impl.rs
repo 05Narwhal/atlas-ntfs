@@ -7,7 +7,7 @@
 //! `FileSystemWrite` (the writer, one transaction per call).
 
 use std::borrow::Cow;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, TryLockError};
 
 use super::engine::NtfsWrite;
@@ -62,6 +62,14 @@ impl FileSystem for NtfsWrite {
 
     fn security(&self, node: NodeId) -> Result<Option<Arc<[u8]>>> {
         self.read().security(node)
+    }
+
+    fn file_attributes(&self, node: NodeId) -> Result<Option<FileAttributes>> {
+        self.read().file_attributes(node)
+    }
+
+    fn holes(&self, node: NodeId) -> Result<Vec<Range<u64>>> {
+        self.read().holes(node)
     }
 
     fn allocation_map(&self, buckets: usize) -> Result<AllocationMap> {

@@ -84,12 +84,13 @@
     )
 )]
 
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
-    AllocationMap, DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem,
-    MAX_ALLOCATION_BUCKETS, Metadata, NodeId, NodeKind, Stream, VolumeInfo, XattrInfo,
+    AllocationMap, DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileAttributes,
+    FileSystem, MAX_ALLOCATION_BUCKETS, Metadata, NodeId, NodeKind, Stream, VolumeInfo, XattrInfo,
 };
 use atlas_fs_core::io::block::BlockSource;
 
@@ -878,6 +879,39 @@ impl FileSystem for Ntfs {
             return Ok(Arc::new(Resident(Vec::new())));
         };
         self.data_source(node.0, data)
+    }
+
+    fn file_attributes(&self, node: NodeId) -> Result<Option<FileAttributes>> {
+        const KEPT: u32 = FileAttributes::READ_ONLY
+            | FileAttributes::HIDDEN
+            | FileAttributes::SYSTEM
+            | FileAttributes::ARCHIVE
+            | FileAttributes::COMPRESSED;
+        let n = self.ctx().load(node.0)?;
+        Ok(n.std.map(|s| FileAttributes(s.attrs & KEPT)))
+    }
+
+    fn holes(&self, node: NodeId) -> Result<Vec<Range<u64>>> {
+        let n = self.file_node(node)?;
+        let Some(data @ Data::NonResident { file, .. }) = &n.data else {
+            return Ok(Vec::new());
+        };
+        // The unwritten runs of a compressed file are how it is compressed, not holes.
+        if data.compressed().is_some() {
+            return Ok(Vec::new());
+        }
+        let (cs, size) = (file.cluster_size(), file.len());
+        let mut out: Vec<Range<u64>> = Vec::new();
+        for run in file.runs().runs().iter().filter(|r| r.lcn.is_none()) {
+            let start = run.vcn.saturating_mul(cs).min(size);
+            let end = run.vcn.saturating_add(run.len).saturating_mul(cs).min(size);
+            match out.last_mut() {
+                _ if start >= end => {}
+                Some(last) if last.end >= start => last.end = last.end.max(end),
+                _ => out.push(start..end),
+            }
+        }
+        Ok(out)
     }
 
     fn security(&self, node: NodeId) -> Result<Option<Arc<[u8]>>> {
