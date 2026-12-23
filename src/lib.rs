@@ -92,7 +92,7 @@ use atlas_fs_core::fs::{
     AllocationMap, DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileAttributes,
     FileSystem, MAX_ALLOCATION_BUCKETS, Metadata, NodeId, NodeKind, Stream, VolumeInfo, XattrInfo,
 };
-use atlas_fs_core::io::block::BlockSource;
+use atlas_fs_core::io::block::{BlockSource, MemSource};
 
 use boot::Geometry;
 use index::{Tree, Walker};
@@ -600,6 +600,22 @@ impl Ntfs {
         Ok(opened)
     }
 
+    fn records_in_use(&self) -> Option<RecordsInUse> {
+        let mft = self.ctx().attributes(0).ok()?;
+        let bitmap = mft
+            .into_iter()
+            .find(|a| a.ty == attr::BITMAP && a.name.is_empty())?;
+        let bitmap: Arc<dyn BlockSource> = match bitmap.body {
+            node::RawBody::Resident(bytes) => Arc::new(MemSource::new(bytes.to_vec())),
+            node::RawBody::NonResident(data) => data,
+        };
+        Some(RecordsInUse {
+            bitmap,
+            piece: Vec::new(),
+            at: 0,
+        })
+    }
+
     fn file_node(&self, node: NodeId) -> Result<Node> {
         let n = self.ctx().load(node.0)?;
         if n.is_dir && !is_link(&n) {
@@ -675,9 +691,42 @@ fn entry_flags(attrs: u32) -> EntryFlags {
     flags
 }
 
+/// Which MFT records are in use, from `$MFT:$BITMAP`, a piece at a time.
+struct RecordsInUse {
+    bitmap: Arc<dyn BlockSource>,
+    /// The piece held and the byte it starts at.
+    piece: Vec<u8>,
+    at: u64,
+}
+
+impl RecordsInUse {
+    /// False when the bitmap says record `n` is free. True when it says
+    /// nothing: the entry is then shown.
+    fn holds(&mut self, n: u64) -> bool {
+        const PIECE: u64 = 4096;
+        let byte = n / 8;
+        let start = byte & !(PIECE - 1);
+        if self.piece.is_empty() || self.at != start {
+            let len = self.bitmap.len().saturating_sub(start).min(PIECE);
+            self.piece.resize(usize::try_from(len).unwrap_or(0), 0);
+            if self.bitmap.read_at(start, &mut self.piece).is_err() {
+                self.piece.clear();
+            }
+            self.at = start;
+        }
+        usize::try_from(byte.saturating_sub(start))
+            .ok()
+            .and_then(|i| self.piece.get(i))
+            .is_none_or(|b| b >> (n % 8) & 1 != 0)
+    }
+}
+
 struct NtDir {
     walker: Walker,
     done: bool,
+    /// Windows does not list an entry whose record is free. `None` when the
+    /// MFT's bitmap cannot be read.
+    records: Option<RecordsInUse>,
 }
 
 impl DirStream for NtDir {
@@ -708,6 +757,9 @@ impl DirStream for NtDir {
             // DOS names repeat a file listed under its long name; records
             // below 16 are the volume's own files (and the root's `.`).
             if found.namespace == 2 || number < FIRST_USER_RECORD || self.walker.name.is_empty() {
+                continue;
+            }
+            if self.records.as_mut().is_some_and(|r| !r.holds(number)) {
                 continue;
             }
             let has_index = found.attrs & attr::ATTR_DIRECTORY_INDEX != 0;
@@ -806,6 +858,7 @@ impl FileSystem for Ntfs {
         Ok(Box::new(NtDir {
             walker: Walker::new(self.tree_of(dir)?),
             done: false,
+            records: self.records_in_use(),
         }))
     }
 
@@ -1001,11 +1054,34 @@ mod tests {
 
     use super::test_volume as tv;
     use super::*;
-    use atlas_fs_core::io::block::MemSource;
     use atlas_fs_core::io::file::FileSource;
 
     fn mounted(image: Vec<u8>) -> Result<Ntfs> {
         mount(Arc::new(MemSource::new(image)))
+    }
+
+    /// Y5 N5d: an index entry whose record `$MFT:$BITMAP` calls free is not listed, as on
+    /// Windows. Both places the bitmap can be: in the record and in clusters of its own.
+    #[test]
+    fn an_entry_of_a_free_record_is_not_listed() {
+        use crate::write::fixture::Fixture;
+        let extend = NodeId(11);
+        for nonres_mft_bitmap in [false, true] {
+            let fixture = |clear_records| Fixture {
+                nonres_mft_bitmap,
+                clear_records,
+                ..Fixture::default()
+            };
+            let names = |image| {
+                let rows = list(&mounted(image).unwrap(), extend).unwrap();
+                rows.into_iter().map(|row| row.0).collect::<Vec<_>>()
+            };
+            let whole = names(fixture(vec![]).build());
+            assert!(whole.iter().any(|n| n == "$Reparse"), "{whole:?}");
+            let without = names(fixture(vec![24]).build());
+            assert_eq!(without.len(), whole.len() - 1, "{without:?}");
+            assert!(without.iter().all(|n| n != "$Reparse"));
+        }
     }
 
     type Row = (String, NodeId, NodeKind, Option<u64>, EntryFlags);
