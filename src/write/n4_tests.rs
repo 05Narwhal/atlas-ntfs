@@ -196,6 +196,90 @@ fn a_link_is_one_file_under_two_names() {
 }
 
 #[test]
+fn one_name_of_a_linked_file_is_renamed_and_the_others_stay() {
+    let f = fixture();
+    let (fs, t) = mounted(&f);
+    // With 8.3 names: the first name has a DOS partner, a link has none.
+    fs.lock().dos_names = true;
+    let root = fs.root();
+    let a = dir(&fs, root, "a");
+    let file = put(&fs, a, "the first name.bin", &payload());
+    fs.link(file, root, "second.bin").unwrap();
+    assert!(matches!(
+        fs.write_support(file).rename,
+        atlas_fs_core::fs::Allowed::Yes
+    ));
+    // By node there is no telling which name is meant.
+    assert!(matches!(
+        fs.rename(file, root, "x.bin"),
+        Err(Error::ReadOnly { .. })
+    ));
+
+    fs.rename_name(a, "the first name.bin", a, "another long name.bin")
+        .unwrap();
+    assert_eq!(find(&fs, "a/the first name.bin"), None);
+    assert_eq!(find(&fs, "a/another long name.bin"), Some(file));
+    assert_eq!(find(&fs, "second.bin"), Some(file));
+    assert_eq!(header_links(&fs, file), 3, "two names and one short name");
+
+    fs.rename_name(root, "second.bin", a, "moved.bin").unwrap();
+    fs.rename_name(a, "moved.bin", a, "MOVED.bin").unwrap();
+    assert_eq!(find(&fs, "second.bin"), None);
+    assert_eq!(find(&fs, "a/another long name.bin"), Some(file));
+    // One short name in all, on the name that had it: Windows allows no second.
+    let mut shape: Vec<(String, u8)> = names_of(&fs, file)
+        .iter()
+        .map(|n| (String::from_utf16_lossy(&n.name), n.namespace))
+        .collect();
+    shape.sort();
+    assert_eq!(
+        shape,
+        [
+            ("ANOTHE~1.BIN".to_owned(), super::dos::DOS),
+            ("MOVED.bin".to_owned(), super::dos::NO_DOS_NAMESPACE),
+            ("another long name.bin".to_owned(), super::dos::WIN32),
+        ]
+    );
+    assert!(matches!(
+        fs.rename_name(a, "MOVED.bin", a, "another long name.bin"),
+        Err(Error::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        fs.rename_name(a, "not there", a, "x"),
+        Err(Error::NotFound { .. })
+    ));
+    // In a batch, and a folder by its name.
+    fs.batch(&mut |w| w.rename_name(a, "MOVED.bin", root, "back.bin"))
+        .unwrap();
+    fs.rename_name(root, "a", root, "folder").unwrap();
+    assert_eq!(find(&fs, "back.bin"), Some(file));
+    assert_eq!(content(&*fs.read(), file), payload());
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+}
+
+#[test]
+fn a_cut_while_one_name_is_renamed_leaves_a_volume_that_mounts() {
+    cuts(
+        &fixture(),
+        |fs| {
+            let root = fs.root();
+            let file = put(fs, root, "one.bin", &payload());
+            fs.link(file, root, "two.bin").unwrap();
+        },
+        |fs| {
+            fs.rename_name(fs.root(), "one.bin", fs.root(), "new.bin")
+                .is_ok()
+        },
+        |fs, _| {
+            // The other name is never touched.
+            let file = find(fs, "two.bin").expect("two.bin");
+            assert_eq!(content(fs, file), payload());
+        },
+    );
+}
+
+#[test]
 fn removing_names_keeps_the_file_until_the_last() {
     let f = fixture();
     let (fs, t) = mounted(&f);
@@ -206,8 +290,9 @@ fn removing_names_keeps_the_file_until_the_last() {
     // `remove` and `rename` are given no name: refused, nothing changes.
     assert!(matches!(fs.remove(file), Err(Error::ReadOnly { .. })));
     assert!(fs.rename(file, root, "three").is_err());
+    // Both are offered: by name.
     let s = fs.write_support(file);
-    assert!(s.remove.is_yes() && !s.rename.is_yes());
+    assert!(s.remove.is_yes() && s.rename.is_yes() && s.links.is_yes());
     // The name that goes is the one asked for.
     fs.remove_name(a, "ONE.bin").unwrap();
     assert_eq!(find(&fs, "a/one.bin"), None);

@@ -92,10 +92,9 @@ impl Vol {
         Ok(())
     }
 
-    /// Removes the one name `name` in `parent` (and its DOS partner). The
-    /// item and its data go with the last name.
-    pub(crate) fn do_remove_name(&mut self, parent: u64, name: &str) -> Result<()> {
-        let up = self.up.clone();
+    /// The item the name `name` in folder `parent` is of, and the name as the
+    /// folder's index stores it.
+    fn named(&mut self, parent: u64, name: &str) -> Result<(u64, Vec<u16>)> {
         let long: Vec<u16> = name.encode_utf16().collect();
         let missing = || Error::NotFound { node: parent };
         if long.is_empty() || long.len() > crate::attr::MAX_NAME_UNITS {
@@ -111,7 +110,7 @@ impl Vol {
         };
         let stored = NameValue::parse(&entry.key)?.name;
         let n = entry.head & REF_MASK;
-        let rec = self.file(n)?.rec.clone();
+        let rec = &self.file(n)?.rec;
         let seq = entry.head >> 48;
         if seq != 0 && seq != u64::from(rec.seq) {
             return Err(other(
@@ -120,6 +119,28 @@ impl Vol {
                 "a folder's entry names an earlier use of a record",
             ));
         }
+        Ok((n, stored))
+    }
+
+    /// Renames or moves the one name `name` in `parent`: a file's other names
+    /// stay.
+    pub(crate) fn do_rename_name(
+        &mut self,
+        parent: u64,
+        name: &str,
+        new_parent: u64,
+        new_name: &str,
+    ) -> Result<()> {
+        let (n, stored) = self.named(parent, name)?;
+        self.do_rename_one(n, Some((parent, &stored)), new_parent, new_name)
+    }
+
+    /// Removes the one name `name` in `parent` (and its DOS partner). The
+    /// item and its data go with the last name.
+    pub(crate) fn do_remove_name(&mut self, parent: u64, name: &str) -> Result<()> {
+        let up = self.up.clone();
+        let (n, stored) = self.named(parent, name)?;
+        let rec = self.file(n)?.rec.clone();
         if let Some(why) = restriction(&rec, What::Remove, &up) {
             return Err(refuse(why));
         }

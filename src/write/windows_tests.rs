@@ -337,6 +337,79 @@ fn write_the_n5_tree_into_copies_of_windows_bases() {
     }
 }
 
+/// One name of a hard-linked file renamed, in a copy of a Windows-made VHD,
+/// for Windows' `chkdsk` to judge:
+/// `Y5_N4_BASE=<base.vhd> Y5_N4_QUEUE=<dir> cargo test --lib rename_names_in_a_copy
+/// -- --ignored`.
+#[test]
+#[ignore = "needs a Windows-made VHD: set Y5_N4_BASE and Y5_N4_QUEUE"]
+fn rename_names_in_a_copy_of_a_windows_base() {
+    use atlas_fs_core::io::block::WritableSlice;
+    let (Ok(base), Ok(queue)) = (std::env::var("Y5_N4_BASE"), std::env::var("Y5_N4_QUEUE")) else {
+        return;
+    };
+    let dst = std::path::Path::new(&queue).join("n4-rename-name.vhd");
+    std::fs::copy(&base, &dst).expect("copies the base");
+    let file = std::fs::read(&dst).expect("reads");
+    let at = (0..file.len().min(16 << 20) / 512)
+        .map(|i| i * 512)
+        .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))
+        .expect("an NTFS boot sector");
+    let sectors = u64::from_le_bytes(file[at + 0x28..at + 0x30].try_into().unwrap());
+    let len = (sectors + 1) * 512;
+    drop(file);
+    let whole = Arc::new(atlas_fs_core::io::file::FileTarget::open(&dst).expect("opens"));
+    let part = Arc::new(WritableSlice::new(whole, at as u64, len).expect("slice"));
+    let fs = mount_writable(part.clone(), super::engine::WriteOptions::default())
+        .expect("a Windows volume mounts for writing");
+    // With 8.3 names, so the renamed name has a DOS partner to take along.
+    fs.lock().dos_names = true;
+    let root = fs.root();
+    let dir = fs.create_dir(root, "links", &NewTimes::default()).unwrap();
+    let bytes: Vec<u8> = (0..70_000u32).map(|i| (i * 7) as u8).collect();
+    let file = fs
+        .create_file(
+            dir,
+            "the first long name.bin",
+            &mut &bytes[..],
+            bytes.len() as u64,
+            &NewTimes::default(),
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+    fs.link(file, root, "second name.bin").unwrap();
+    fs.link(file, dir, "third.bin").unwrap();
+    fs.rename_name(dir, "the first long name.bin", dir, "another long name.bin")
+        .unwrap();
+    fs.rename_name(root, "second name.bin", dir, "moved second name.bin")
+        .unwrap();
+    fs.rename_name(dir, "third.bin", dir, "Third.bin").unwrap();
+    fs.close().unwrap();
+    let report = crate::check::check(part);
+    assert!(report.is_clean(), "{:?}", report.problems);
+    let listed: Vec<String> = [
+        "links/another long name.bin",
+        "links/moved second name.bin",
+        "links/Third.bin",
+    ]
+    .iter()
+    .map(|path| {
+        format!(
+            "{{ \"path\": \"{path}\", \"size\": {}, \"sha256\": \"{}\" }}",
+            bytes.len(),
+            sha(&bytes)
+        )
+    })
+    .collect();
+    let json = format!(
+        "{{ \"name\": \"n4-rename-name\", \"format\": \"ntfs\", \"unit\": \"N4\", \
+         \"note\": \"rename_name on a file with three names\", \"files\": [{}], \
+         \"absent\": [\"second name.bin\", \"links/the first long name.bin\"], \"dirty\": false }}",
+        listed.join(", ")
+    );
+    std::fs::write(dst.with_extension("expect.json"), json).unwrap();
+}
+
 /// Unit N6: operations on in-memory copies of the Windows-made journal and
 /// quota volumes. The journal passes its maximum size (a trim); the checker,
 /// including the journal invariants, is clean after every stage.

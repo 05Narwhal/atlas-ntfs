@@ -50,7 +50,7 @@ fuzz_target!(|data: &[u8]| {
     let mut ids: Vec<NodeId> = vec![fs.root()];
     let times = NewTimes::default();
     for step in script.chunks_exact(3).take(MAX_STEPS) {
-        let (op, a, b) = (step[0] % 11, usize::from(step[1]), step[2]);
+        let (op, a, b) = (step[0] % 12, usize::from(step[1]), step[2]);
         let pick = |i: usize| ids.get(i % ids.len()).copied().unwrap_or(NodeId(5));
         let bytes = vec![b; usize::from(b) * 37 % 3000];
         match op {
@@ -92,6 +92,15 @@ fuzz_target!(|data: &[u8]| {
             7 => {
                 let prefix = ["f", "l", "k", "r"][a % 4];
                 let _ = fs.remove_name(pick(a / 4), &format!("{prefix}{b}"));
+            }
+            11 => {
+                let prefix = ["f", "l", "d", "r"][a % 4];
+                let _ = fs.rename_name(
+                    pick(a / 4),
+                    &format!("{prefix}{b}"),
+                    pick(a / 16),
+                    &format!("r{}", b.wrapping_add(step[1])),
+                );
             }
             8 => {
                 let _ = fs.write_xattr(

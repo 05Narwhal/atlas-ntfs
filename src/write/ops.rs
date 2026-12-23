@@ -162,11 +162,6 @@ pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static
             }
         }
     }
-    // `rename` is given the item, not the name to change: with several names
-    // there is no telling which. (`remove_name` takes the name.)
-    if matches!(what, What::Rename) && links::name_count(rec).map_or(true, |c| c > 1) {
-        return Some("This file has several names (hard links): which one to rename is not known");
-    }
     if dir && matches!(what, What::Link) {
         return Some("NTFS has no hard links to folders");
     }
@@ -957,6 +952,19 @@ impl Vol {
     // ---- rename ----
 
     pub(crate) fn do_rename(&mut self, n: u64, new_parent: u64, new_name: &str) -> Result<()> {
+        self.do_rename_one(n, None, new_parent, new_name)
+    }
+
+    /// Renames or moves `n`. `picked` is the folder and the stored name the
+    /// caller reached it by: of a file with several names only that one (and
+    /// its DOS partner) changes, and without it such a file is refused.
+    pub(crate) fn do_rename_one(
+        &mut self,
+        n: u64,
+        picked: Option<(u64, &[u16])>,
+        new_parent: u64,
+        new_name: &str,
+    ) -> Result<()> {
         let up = self.up.clone();
         let long = names::validate(new_name)?;
         let rec = self.file(n)?.rec.clone();
@@ -964,11 +972,31 @@ impl Vol {
             return Err(refuse(why));
         }
         let pref = self.parent_ref(new_parent)?;
-        let names = links::names_of(&rec)?;
-        let old = names
+        let several = links::name_count(&rec)? > 1;
+        // The names that go, the new one taking their place.
+        let gone: Vec<NameValue> = match picked {
+            _ if !several => links::names_of(&rec)?.into_iter().map(|(_, v)| v).collect(),
+            Some(_) if rec.flags & IS_DIR != 0 => {
+                return Err(other(
+                    STRUCTURE,
+                    Location::Object(n),
+                    "a folder has several names",
+                ));
+            }
+            Some((parent, stored)) => {
+                links::remove_name(&mut rec.clone(), parent, stored, &up)?.names
+            }
+            // Only `remove_name` and `rename_name` say which name is meant.
+            None => {
+                return Err(refuse(
+                    "This file has several names (hard links): which one to rename is not known",
+                ));
+            }
+        };
+        let old = gone
             .iter()
-            .find(|(_, v)| v.namespace != dos::DOS)
-            .map(|(_, v)| v.clone())
+            .find(|v| v.namespace != dos::DOS)
+            .cloned()
             .ok_or_else(|| other(STRUCTURE, Location::Object(n), "file has no name"))?;
         let old_parent = old.parent & REF_MASK;
         if old_parent == new_parent && old.name == long {
@@ -1017,7 +1045,7 @@ impl Vol {
                 bit: reason::RENAME_NEW_NAME,
             });
         }
-        let old_values: Vec<NameValue> = names.into_iter().map(|(_, v)| v).collect();
+        let old_values = gone;
         let same = old_parent == new_parent;
         // Same folder: the old entries go first, so the new name may differ
         // from the old one only in case.
@@ -1038,7 +1066,15 @@ impl Vol {
             self.name_free(new_parent, &long, new_name)?;
             self.txn.mutating = true;
         }
-        let plan = self.plan_names(new_parent, &long)?;
+        // A file has one short name among all its names (chkdsk reports a
+        // second): a linked file's new name takes one only from the name it
+        // replaces.
+        let short = |v: &NameValue| matches!(v.namespace, dos::DOS | dos::WIN32_AND_DOS);
+        let plan = if several && !old_values.iter().any(short) {
+            dos::Plan::NoDos
+        } else {
+            self.plan_names(new_parent, &long)?
+        };
         let mut base = current_name(
             &rec,
             &NameValue {
@@ -1060,7 +1096,12 @@ impl Vol {
         let now = self.now();
         {
             let l = self.file(n)?;
-            l.rec.attrs.retain(|a| a.ty != attr::FILE_NAME);
+            // The other names of a linked file stay.
+            if several {
+                links::remove_name(&mut l.rec, old_parent, &old.name, &up)?;
+            } else {
+                l.rec.attrs.retain(|a| a.ty != attr::FILE_NAME);
+            }
             for v in &values {
                 l.rec.add(links::file_name_attr(v))?;
             }

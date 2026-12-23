@@ -81,6 +81,15 @@ impl FileSystem for NtfsWrite {
     }
 }
 
+/// A name that listed with U+FFFD is not what is on disk and finds nothing:
+/// `Unsupported`, so the caller renames the node instead.
+fn as_listed(name: &str) -> Result<()> {
+    if name.contains('\u{FFFD}') {
+        return Err(Error::unsupported("this name cannot be looked up"));
+    }
+    Ok(())
+}
+
 impl FileSystemWrite for NtfsWrite {
     fn write_support(&self, node: NodeId) -> WriteSupport {
         let n = node.0;
@@ -288,6 +297,25 @@ impl FileSystemWrite for NtfsWrite {
         .map(NodeId)
     }
 
+    fn rename_name(
+        &self,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_name: &str,
+    ) -> Result<()> {
+        as_listed(name)?;
+        self.lock().commit_pending(&self.reader)?;
+        let node = self.read().lookup(parent, name).ok().flatten();
+        let mut v = self.lock();
+        if let Some(node) = node {
+            v.room_for(&self.reader, node.0)?;
+        }
+        v.transact(&self.reader, |v| {
+            v.do_rename_name(parent.0, name, new_parent.0, new_name)
+        })
+    }
+
     fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
         self.lock().commit_pending(&self.reader)?;
         // The item the name is of, for the room its record needs (a missing
@@ -416,6 +444,20 @@ impl FileSystemWrite for Batch<'_> {
         let mut v = self.0.lock();
         v.batched(&self.0.reader, |v| {
             v.do_rename(node.0, new_parent.0, new_name)
+        })
+    }
+
+    fn rename_name(
+        &self,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_name: &str,
+    ) -> Result<()> {
+        as_listed(name)?;
+        let mut v = self.0.lock();
+        v.batched(&self.0.reader, |v| {
+            v.do_rename_name(parent.0, name, new_parent.0, new_name)
         })
     }
 
