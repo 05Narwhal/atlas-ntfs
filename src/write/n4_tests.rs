@@ -259,6 +259,47 @@ fn one_name_of_a_linked_file_is_renamed_and_the_others_stay() {
 }
 
 #[test]
+fn the_check_reports_a_second_short_name() {
+    let f = fixture();
+    let (fs, t) = mounted(&f);
+    fs.lock().dos_names = true;
+    let root = fs.root();
+    let file = put(&fs, root, "the first name.bin", &payload());
+    fs.link(file, root, "second.bin").unwrap();
+    fs.close().unwrap();
+    assert_clean(&f, &t);
+    // The second name is made a short one too, in the record and nowhere else.
+    {
+        let mut v = fs.lock();
+        v.transact(&fs.reader, |v| {
+            for a in &mut v.file(file.0)?.rec.attrs {
+                if a.ty == crate::attr::FILE_NAME
+                    && let Value::Resident { data, .. } = &mut a.value
+                {
+                    let mut name = NameValue::parse(data)?;
+                    if name.namespace == super::dos::NO_DOS_NAMESPACE {
+                        name.namespace = super::dos::DOS;
+                        *data = name.encode();
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    fs.close().unwrap();
+    let report = crate::check::check(Arc::new(MemTarget::new(t.snapshot())));
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.text.contains("has 2 short names")),
+        "{:?}",
+        report.problems
+    );
+}
+
+#[test]
 fn a_cut_while_one_name_is_renamed_leaves_a_volume_that_mounts() {
     cuts(
         &fixture(),

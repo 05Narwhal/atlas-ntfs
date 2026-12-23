@@ -14,10 +14,17 @@ const NTFS_READ: &[Cell] = &[
         .proof("release:NTFS")
         .note("Windows-made base volumes"),
     Cell::new(F::ReadData, L::RealImages).proof("release:NTFS"),
-    Cell::new(F::Compression, L::Implemented).note("LZNT1"),
-    Cell::new(F::AltStreams, L::Implemented).note("read as extended attributes"),
-    Cell::new(F::SymLinks, L::Implemented).note("reported as stored, never followed"),
-    Cell::new(F::HardLinks, L::Implemented),
+    Cell::new(F::Compression, L::GeneratedImages)
+        .proof("test:a_compressed_file_reads_through_a_mounted_volume")
+        .note("LZNT1"),
+    Cell::new(F::AltStreams, L::GeneratedImages)
+        .proof("test:streams_are_written_replaced_and_removed")
+        .note("read as extended attributes"),
+    Cell::new(F::SymLinks, L::GeneratedImages)
+        .proof("test:links_to_paths_are_read_back_and_indexed")
+        .note("reported as stored, never followed"),
+    Cell::new(F::HardLinks, L::GeneratedImages)
+        .proof("test:a_link_is_one_file_under_two_names"),
     Cell::new(F::Acls, L::RealImages)
         .proof("test:every_node_of_a_windows_made_volume_reads_back_a_valid_descriptor")
         .note("owner, group and every entry of the DACL and SACL are parsed (`security::Descriptor`); every item of a Windows-made volume with ACL folders reads back a valid descriptor, and `$Secure` is checked link by link; Properties shows them"),
@@ -38,7 +45,7 @@ const NTFS_WRITE: &[Cell] = &[
         Cell::new(F::CrashSafety, L::Partial).proof("release:NTFS").note("25 cuts on a Windows-made base: chkdsk clean on 9, the other 16 clean after chkdsk /f /x (the $MFTMirr lags the $MFT)"),
         Cell::new(F::Acls, L::RealImages).proof("release:NTFS").note("a new item takes the parent\x27s inheritable entries; `set_security` for one item and below a folder; Windows chkdsk clean with no event 55 on the images where the engine wrote `$Secure` (s5-inherit, s5-root, s5b-set, s5b-push, s5b-cross); a copy inside the volume keeps owner and explicit entries and re-inherits (the app, Y5 N2); reading the descriptors back with `icacls` was a hand check (y3 hand-check row 6)"),
         Cell::new(F::Encryption, L::NotSupported).proof("test:nothing_is_written_into_an_encrypted_folder_and_an_encrypted_file_is_not_overwritten").note("EFS is never written: an encrypted file\x27s content and streams are not changed, nothing is made in an encrypted folder; renaming and removing them is allowed"),
-        Cell::new(F::AltStreams, L::Partial).note("lane N audits create and remove of streams"),
+        Cell::new(F::AltStreams, L::GeneratedImages).proof("test:streams_are_written_replaced_and_removed").note("named streams of files and folders are created, replaced and removed (up to 128 an item), with crash cuts for both; Windows chkdsk was clean after a copy that wrote one (Y5 N2c), and has not judged a removal"),
         Cell::new(F::Journal, L::NotSupported).note("the writer adds no $LogFile records: it refuses an unclean log or hibernation and marks the volume dirty while it writes"),
         Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
         Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),

@@ -596,6 +596,7 @@ fn check_inner(
         if *n < 24 {
             continue;
         }
+        let mut short_names = 0usize;
         for (_, h) in crate::write::links::names_of(&f.rec).unwrap_or_default() {
             let dir = h.parent & REF_MASK;
             let ok = named.get(&(dir, *n)).is_some_and(|vs| {
@@ -608,8 +609,15 @@ fn check_inner(
                     format!("record {n} has a name its folder {dir} lacks"),
                 );
             }
+            short_names = short_names.saturating_add(usize::from(h.namespace == dos::DOS));
         }
-        let _ = dos::DOS;
+        // Windows gives a file one 8.3 name, however many links it has; `chkdsk` reports more.
+        if short_names > 1 {
+            r.add(
+                Kind::Corrupt,
+                format!("record {n} has {short_names} short names"),
+            );
+        }
     }
     // The data attributes: sizes, units, and the flags the names repeat.
     for (n, f) in &files {
