@@ -33,7 +33,7 @@ const NTFS_READ: &[Cell] = &[
         .note("EFS (AES-256) files are listed and marked (`EntryFlags::ENCRYPTED`) and read, with their alternate streams, through a `KeyProvider` (a `.pfx` file with feature `pfx`; a provider can also be written over a certificate store, and Disk Atlas has a Windows one that has not been run yet): every file of a Windows-made volume decrypts to the SHA-256 Windows recorded before encrypting; ECC keys and files made with DESX or 3DES are not read; the entry of a recovery agent is tried and has not been tested on a real one; a copy leaves encrypted files out"),
     Cell::new(F::Journal, L::Partial)
         .proof("test:finished_changes_are_redone_and_unfinished_ones_taken_back")
-        .note("an unclean $LogFile is replayed in memory: six crash images Windows 11 made (writers paused during the copy, 2 MiB logs only) match its own recovery file for file; a version 1.1 log or an operation not measured is not replayed and Ntfs::log_status says so"),
+        .note("an unclean $LogFile is replayed in memory: six crash images Windows 11 made (writers paused during the copy, 2 MiB logs only) match its own recovery file for file; a version 1.1 log (Windows 11 cannot make one, so none was measured) or an operation not measured is not replayed and Ntfs::log_status says so"),
 ];
 
 const NTFS_WRITE: &[Cell] = &[
