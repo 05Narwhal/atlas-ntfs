@@ -646,3 +646,22 @@ pub(crate) fn fuzz_volumes() -> Vec<(&'static str, Vec<u8>)> {
     .map(|(name, case)| (name, faulted(case).0.snapshot()))
     .collect()
 }
+
+#[test]
+fn clusters_bitlocker_owns_are_not_freed() {
+    let (mem, p) = faulted("lost");
+    let (lo, len) = p.free[2];
+    let mut options = opts().with_repair(Arc::new(Kept::default()));
+    let cs = u64::from(crate::mount_raw(mem.clone()).unwrap().geo.cluster_size);
+    // Four clusters in the middle of the lost stretch.
+    let bytes = |from: u64, to: u64| from * cs..to * cs;
+    options.under_bitlocker = Some(vec![bytes(lo + 10, lo + 14)]);
+    let fs = mount_writable(mem.clone(), options).expect("mounts");
+    create(&fs, "new.bin").expect("creates");
+    drop(fs);
+    let after = crate::mount_raw(mem).unwrap();
+    let marked = |from, to| after.check_reserved_in_use(&[bytes(from, to)]).is_ok();
+    assert!(marked(lo + 10, lo + 14));
+    assert!(!marked(lo, lo + 10));
+    assert!(!marked(lo + 14, lo + len));
+}

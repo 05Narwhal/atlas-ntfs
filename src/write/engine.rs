@@ -673,12 +673,15 @@ const _: () = {
 pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<NtfsWrite> {
     let source: Arc<dyn BlockSource> = target.clone();
     let reader = crate::mount_raw(source)?;
-    let under_bitlocker = opts.under_bitlocker.is_some();
     let repair = match &opts.repair {
         // The repair's scan reads every record, and decides about `$MFT:$BITMAP` itself.
         Some(journal) => {
             super::volume::preflight_for_repair(&reader, opts.under_bitlocker.as_deref())?;
-            super::repair::plan(&reader, Arc::clone(journal), under_bitlocker)?
+            super::repair::plan(
+                &reader,
+                Arc::clone(journal),
+                opts.under_bitlocker.as_deref(),
+            )?
         }
         None => {
             match &opts.under_bitlocker {

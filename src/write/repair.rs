@@ -28,6 +28,7 @@
 //! the mount refuses a volume where the two disagree, since nothing says which one is right.
 //! A dirty volume or a log that is not clean is refused before any of this.
 
+use std::ops::Range;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use super::engine::Vol;
@@ -100,14 +101,20 @@ pub(crate) struct Repair {
 pub(crate) fn plan(
     fs: &Ntfs,
     journal: Arc<dyn RepairJournal>,
-    under_bitlocker: bool,
+    reserved: Option<&[Range<u64>]>,
 ) -> Result<Option<Repair>> {
-    let Scan { faults, mut damage } = scan(fs)?;
+    let Scan {
+        mut faults,
+        mut damage,
+    } = scan(fs)?;
+    if let Some(reserved) = reserved {
+        faults.lost = without(faults.lost, reserved, u64::from(fs.geo.cluster_size));
+    }
     if faults.is_empty() {
         return Ok(None);
     }
     if damage.is_none() {
-        damage = check::other_problems(fs.source.clone(), under_bitlocker);
+        damage = check::other_problems(fs.source.clone(), reserved.is_some());
     }
     if faults.missing_cut_short || (faults.under_marked() && damage.is_some()) {
         return Err(refuse(UNDER_MARKED));
@@ -123,6 +130,25 @@ pub(crate) fn plan(
         faults,
         skip: damage,
     }))
+}
+
+/// `lost` without the clusters that touch a range BitLocker owns: whether a file record holds
+/// them or not, they are never freed.
+fn without(lost: Vec<(u64, u64)>, reserved: &[Range<u64>], cluster: u64) -> Vec<(u64, u64)> {
+    let cluster = cluster.max(1);
+    let ranges = reserved.iter().filter(|r| r.end > r.start);
+    ranges.fold(lost, |lost, r| {
+        let lo = r.start.checked_div(cluster).unwrap_or(0);
+        let hi = r.end.div_ceil(cluster);
+        lost.into_iter()
+            .flat_map(|(first, count)| {
+                let end = first.saturating_add(count);
+                [(first, end.min(lo)), (first.max(hi), end)]
+            })
+            .filter(|&(from, to)| from < to)
+            .map(|(from, to)| (from, to.saturating_sub(from)))
+            .collect()
+    })
 }
 
 struct Scan {
