@@ -10,16 +10,28 @@ use std::sync::Arc;
 use super::fixture::{CLUSTER, Fixture, clean_log};
 use super::logfile::tests::page;
 use atlas_fs_core::error::Error;
+use atlas_fs_core::fs::{FileSystem, HealthFlag, VolumeUuid, WriteVerdict};
 use atlas_fs_core::io::block::MemSource;
 
 /// The reason the fixture is refused with, or `None` when it passes.
 fn verdict(f: &Fixture) -> Option<String> {
     let fs = crate::mount(Arc::new(MemSource::new(f.build()))).expect("mounts");
-    match fs.check_writable() {
+    let got = match fs.check_writable() {
         Ok(()) => None,
         Err(Error::ReadOnly { reason }) => Some(reason.into_owned()),
         Err(other) => panic!("not a refusal: {other}"),
+    };
+    // health() says what the write mount does. It does not read all of `$MFT`, so the one
+    // fault only that finds is reported as writable.
+    let health = fs.health();
+    match (&got, health.write) {
+        (None, WriteVerdict::Allowed) => assert!(health.flags.is_empty()),
+        (Some(_), WriteVerdict::Refused(flag)) => assert!(health.flags.contains(&flag)),
+        (Some(_), WriteVerdict::Unknown) => assert!(f.backup_fill.is_some(), "{got:?}"),
+        (Some(_), WriteVerdict::Allowed) => assert!(!f.clear_records.is_empty(), "{got:?}"),
+        other => panic!("health disagrees with the write mount: {other:?} {health:?}"),
     }
+    got
 }
 
 fn refused(f: &Fixture, needle: &str) {
@@ -555,4 +567,83 @@ fn measure_windows_unused_records() {
             );
         }
     }
+}
+
+/// A fixture the whole write mount takes, not only the preflight.
+fn writable() -> Fixture {
+    Fixture {
+        nonres_mft_bitmap: true,
+        ..Fixture::default()
+    }
+}
+
+#[test]
+fn health_names_the_state_and_the_write_mount_does_what_it_says() {
+    let clean_log = || Fixture::default().log;
+    let cases = [
+        (writable(), None),
+        (
+            Fixture {
+                flags: 0x0001,
+                ..writable()
+            },
+            Some(HealthFlag::Dirty),
+        ),
+        (
+            Fixture {
+                hiberfil: Some(*b"hibr"),
+                ..writable()
+            },
+            Some(HealthFlag::Hibernated),
+        ),
+        (
+            Fixture {
+                log: vec![0; clean_log().len()],
+                ..writable()
+            },
+            Some(HealthFlag::UnreplayedJournal),
+        ),
+        (
+            Fixture {
+                minor: 2,
+                ..writable()
+            },
+            Some(HealthFlag::ReadOnlyFeature),
+        ),
+        (
+            Fixture {
+                mirror_differs: true,
+                ..writable()
+            },
+            Some(HealthFlag::ErrorsRecorded),
+        ),
+    ];
+    for (f, flag) in cases {
+        let image = Arc::new(atlas_fs_core::io::block::MemTarget::new(f.build()));
+        let health = crate::mount(image.clone()).unwrap().health();
+        let mounted = crate::write::engine::mount_writable(image, Default::default());
+        match flag {
+            None => {
+                assert_eq!(health.write, WriteVerdict::Allowed);
+                assert_eq!(mounted.unwrap().health().write, WriteVerdict::Allowed);
+            }
+            Some(flag) => {
+                assert_eq!(health.write, WriteVerdict::Refused(flag), "{health:?}");
+                assert!(
+                    matches!(mounted.map(|_| ()), Err(Error::ReadOnly { .. })),
+                    "{flag:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_volume_has_its_serial_and_its_capabilities() {
+    let fs = Fixture::default().mount();
+    let Some(VolumeUuid::Serial64(serial)) = fs.volume_uuid() else {
+        panic!("no serial");
+    };
+    assert_eq!(serial, fs.geo.serial);
+    assert!(fs.capabilities().is_some());
 }

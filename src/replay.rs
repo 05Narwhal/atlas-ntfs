@@ -1051,6 +1051,10 @@ mod tests {
                 "snap {i}: {:?}",
                 fs.log_status()
             );
+            // health() says the same, and that the reading is through a replay.
+            let health = atlas_fs_core::fs::FileSystem::health(&fs);
+            let flag = atlas_fs_core::fs::HealthFlag::UnreplayedJournal;
+            assert!(health.flags.contains(&flag), "{health:?}");
             assert!(
                 matches!(fs.check_writable(), Err(Error::ReadOnly { .. })),
                 "snap {i}"

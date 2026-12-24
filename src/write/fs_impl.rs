@@ -12,11 +12,13 @@ use std::sync::{Arc, TryLockError};
 
 use super::engine::NtfsWrite;
 use super::ops::{Carry, FIRST_USER, ROOT, What, restriction};
+use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, ApplySecurity, DirStream, Extent, FileAttributes, FileSystem,
-    FileSystemWrite, LinkKind, Metadata, NewFile, NewTimes, NodeId, NodeKind, ScanEntry,
-    ScanSummary, SetTimes, Stream, VolumeIdentity, VolumeInfo, WriteSupport, XattrInfo,
+    FileSystemWrite, HealthFlag, LinkKind, Metadata, NewFile, NewTimes, NodeId, NodeKind,
+    ScanEntry, ScanSummary, SetTimes, Stream, VolumeHealth, VolumeIdentity, VolumeInfo, VolumeUuid,
+    WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::BlockSource;
 
@@ -30,6 +32,32 @@ impl FileSystem for NtfsWrite {
 
     fn root(&self) -> NodeId {
         self.read().root()
+    }
+
+    fn capabilities(&self) -> Option<&'static Capabilities> {
+        self.read().capabilities()
+    }
+
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        self.read().volume_uuid()
+    }
+
+    fn link_count(&self, node: NodeId) -> Result<Option<u32>> {
+        self.read().link_count(node)
+    }
+
+    /// The mount passed every check. After a write failed the volume is left marked dirty.
+    fn health(&self) -> VolumeHealth {
+        let failed = match self.vol.try_lock() {
+            Ok(volume) => volume.failed,
+            Err(TryLockError::Poisoned(p)) => p.into_inner().failed,
+            Err(TryLockError::WouldBlock) => false,
+        };
+        if failed {
+            VolumeHealth::refused(HealthFlag::Dirty)
+        } else {
+            VolumeHealth::clean()
+        }
     }
 
     fn metadata(&self, node: NodeId) -> Result<Metadata> {

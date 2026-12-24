@@ -25,7 +25,7 @@ use super::super::volinfo::{self, VolumeState};
 use super::super::{Ntfs, ROOT_RECORD, attr, boot, count_set, le};
 use super::logfile::{self, LogState};
 use atlas_fs_core::error::{Error, Location, Result};
-use atlas_fs_core::fs::NodeId;
+use atlas_fs_core::fs::{HealthFlag, NodeId, VolumeHealth, WriteVerdict};
 use atlas_fs_core::io::block::BlockSource;
 
 /// `$MFTMirr`, `$LogFile`, `$Secure` and `$Extend`.
@@ -55,6 +55,7 @@ const MAX_MIRROR_RECORDS: u64 = 4;
 /// Bytes of `$MFT` read at once by the "marked free but in use" check.
 const MFT_PIECE: u64 = 1 << 20;
 
+const VERSION: &str = "This NTFS version";
 const DIRTY: &str = "Windows marked this volume as needing a check: run chkdsk on Windows first";
 const NOT_SHUT_DOWN: &str =
     "Windows did not shut this volume down cleanly. Open it on Windows and shut down fully";
@@ -113,20 +114,87 @@ pub(super) fn preflight_for_repair(
     }
 }
 
+/// The checks of the volume's state, in the order the write mount makes them: the mount stops
+/// at the first refusal and [`health_of`] collects every one. The second argument is
+/// `under_bitlocker`.
+const STATE_CHECKS: [fn(&Ntfs, bool) -> Result<()>; 9] = [
+    |fs, _| layout(fs),
+    |fs, _| version_and_flags(fs),
+    |fs, _| system_files_present(fs),
+    |fs, _| {
+        if upcase_is_usable(fs) {
+            Ok(())
+        } else {
+            Err(refuse(UPCASE))
+        }
+    },
+    |fs, _| log_is_clean(fs),
+    |fs, _| {
+        if hibernated(fs)? {
+            Err(refuse(HIBERNATED))
+        } else {
+            Ok(())
+        }
+    },
+    |fs, _| mirror_matches(fs),
+    backup_boot_sector_matches,
+    |fs, _| bitmap_covers_system_files(fs),
+];
+
 fn before_the_space_maps(fs: &Ntfs, under_bitlocker: bool) -> Result<()> {
-    layout(fs)?;
-    version_and_flags(fs)?;
-    system_files_present(fs)?;
-    if !upcase_is_usable(fs) {
-        return Err(refuse(UPCASE));
+    STATE_CHECKS
+        .iter()
+        .try_for_each(|check| check(fs, under_bitlocker))
+}
+
+/// What a refusal's words mean as a health flag.
+fn flag_of(reason: &str) -> HealthFlag {
+    match reason {
+        DIRTY => HealthFlag::Dirty,
+        NOT_SHUT_DOWN => HealthFlag::UnreplayedJournal,
+        HIBERNATED => HealthFlag::Hibernated,
+        LAYOUT => HealthFlag::ReadOnlyFeature,
+        r if r.starts_with(VERSION) => HealthFlag::ReadOnlyFeature,
+        r if r.starts_with("Windows ") || r.starts_with("chkdsk ") => HealthFlag::Unfinished,
+        _ => HealthFlag::ErrorsRecorded,
     }
-    log_is_clean(fs)?;
-    if hibernated(fs)? {
-        return Err(refuse(HIBERNATED));
+}
+
+/// What a write mount would say about `fs` as it is on disk, from the same checks
+/// ([`STATE_CHECKS`]); a check that cannot be made leaves the verdict unknown. Two things the
+/// write mount can still refuse are left to it: an `$MFT:$BITMAP` that calls a used record
+/// free (finding it reads all of `$MFT`; a mount with a journal repairs it), and layouts the
+/// writer's own opening refuses (a resident `$MFT:$BITMAP`, an unusual change journal or quota
+/// database).
+pub(crate) fn health_of(fs: &Ntfs) -> VolumeHealth {
+    let mut flags: Vec<HealthFlag> = Vec::new();
+    let mut refused = None;
+    let mut unknown = false;
+    for check in STATE_CHECKS {
+        match check(fs, false) {
+            Ok(()) => {}
+            Err(Error::ReadOnly { reason }) => {
+                // BitLocker's filled backup sector: only the caller knows the volume is under
+                // it, so this cannot say which way the write mount goes.
+                if reason == BOOT_BACKUP && backup_boot_sector_matches(fs, true).is_ok() {
+                    unknown = true;
+                    continue;
+                }
+                let flag = flag_of(&reason);
+                refused.get_or_insert(flag);
+                if !flags.contains(&flag) {
+                    flags.push(flag);
+                }
+            }
+            Err(_) => unknown = true,
+        }
     }
-    mirror_matches(fs)?;
-    backup_boot_sector_matches(fs, under_bitlocker)?;
-    bitmap_covers_system_files(fs)
+    let write = match refused {
+        Some(flag) => WriteVerdict::Refused(flag),
+        None if unknown => WriteVerdict::Unknown,
+        None => WriteVerdict::Allowed,
+    };
+    VolumeHealth::new(flags, write)
 }
 
 impl Ntfs {
@@ -182,7 +250,7 @@ fn version_and_flags(fs: &Ntfs) -> Result<()> {
     let state: VolumeState = damaged(fs.volume_state(), MISSING)?;
     if (state.major, state.minor) != (3, 1) {
         return Err(refuse(format!(
-            "This NTFS version ({}.{}) is read-only in Disk Atlas",
+            "{VERSION} ({}.{}) is read-only in Disk Atlas",
             state.major, state.minor
         )));
     }

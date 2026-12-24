@@ -161,6 +161,9 @@ fn a_link_is_one_file_under_two_names() {
     assert_eq!(find(&fs, "two.bin"), Some(file));
     assert_eq!(find(&fs, "a/one.bin"), Some(file));
     assert_eq!(header_links(&fs, file), 2);
+    // A DOS short name beside a long one is not another link.
+    assert_eq!(fs.link_count(file).unwrap(), Some(2));
+    assert_eq!(fs.link_count(a).unwrap(), Some(1));
     let names = names_of(&fs, file);
     assert!(names.iter().all(|n| n.real == 5000 && n.allocated > 0));
     assert_eq!(names.iter().filter(|n| n.namespace == 0).count(), 2);

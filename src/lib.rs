@@ -87,10 +87,12 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
     AllocationMap, DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileAttributes,
-    FileSystem, MAX_ALLOCATION_BUCKETS, Metadata, NodeId, NodeKind, Stream, VolumeInfo, XattrInfo,
+    FileSystem, MAX_ALLOCATION_BUCKETS, Metadata, NodeId, NodeKind, Stream, VolumeHealth,
+    VolumeInfo, VolumeUuid, XattrInfo,
 };
 use atlas_fs_core::io::block::BlockSource;
 
@@ -181,6 +183,8 @@ pub struct Ntfs {
     /// `$Secure`, opened on the first security query, and the descriptors read.
     secure: Mutex<security::Cache>,
     log: LogStatus,
+    /// What the mount found about writing the volume as it is on disk.
+    health: VolumeHealth,
     /// Which MFT records are in use, read at the first listing; a write drops it.
     records: OnceLock<Option<Arc<[u8]>>>,
     /// Where encrypted files get their keys from (shared with the write mount's re-mounts).
@@ -246,6 +250,8 @@ fn try_mft(source: &Arc<dyn BlockSource>, geo: &Geometry, lcn: u64) -> Result<Ar
 /// `$MFT` nor its mirror's copy of record 0 is usable.
 pub fn mount(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
     let mut fs = mount_raw(Arc::clone(&source))?;
+    // Judged on the disk as it is, which is what a write mount sees.
+    fs.health = write::volume::health_of(&fs);
     fs.log = match replay_log(&fs) {
         Ok(Ok(None)) => LogStatus::Clean,
         Ok(Ok(Some(done))) => {
@@ -253,6 +259,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
             match mount_raw(Arc::new(done.overlay)) {
                 Ok(mut replayed) => {
                     replayed.log = LogStatus::Replayed { redone, undone };
+                    replayed.health = fs.health;
                     return Ok(replayed);
                 }
                 Err(_) => LogStatus::NotReplayed("the replayed volume does not mount"),
@@ -319,6 +326,7 @@ pub(crate) fn mount_raw(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
         info: VolumeInfo::new(""),
         secure: Mutex::new(security::Cache::default()),
         log: LogStatus::Clean,
+        health: VolumeHealth::unknown(),
         records: OnceLock::new(),
         keys: Arc::default(),
     };
@@ -783,6 +791,33 @@ impl FileSystem for Ntfs {
 
     fn root(&self) -> NodeId {
         NodeId(ROOT_RECORD)
+    }
+
+    fn capabilities(&self) -> Option<&'static Capabilities> {
+        CAPABILITIES.first()
+    }
+
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        Some(VolumeUuid::Serial64(self.geo.serial))
+    }
+
+    /// The names of the record that are not DOS short names.
+    fn link_count(&self, node: NodeId) -> Result<Option<u32>> {
+        let attrs = self.ctx().attributes(node.0)?;
+        let names = attrs
+            .iter()
+            .filter(|a| a.ty == attr::FILE_NAME)
+            .filter_map(|a| match &a.body {
+                node::RawBody::Resident(v) => attr::FileName::parse(v).ok(),
+                node::RawBody::NonResident(_) => None,
+            })
+            .filter(|n| n.namespace != write::dos::DOS)
+            .count();
+        Ok(u32::try_from(names).ok())
+    }
+
+    fn health(&self) -> VolumeHealth {
+        self.health.clone()
     }
 
     fn metadata(&self, node: NodeId) -> Result<Metadata> {
