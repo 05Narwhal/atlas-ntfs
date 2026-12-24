@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::fixture::{CLUSTER, Fixture, clean_log};
 use super::logfile::tests::page;
 use atlas_fs_core::error::Error;
-use atlas_fs_core::fs::{FileSystem, HealthFlag, VolumeUuid, WriteVerdict};
+use atlas_fs_core::fs::{FileSystem, HealthFlag, JournalState, VolumeUuid, WriteVerdict};
 use atlas_fs_core::io::block::MemSource;
 
 /// The reason the fixture is refused with, or `None` when it passes.
@@ -620,7 +620,14 @@ fn health_names_the_state_and_the_write_mount_does_what_it_says() {
     ];
     for (f, flag) in cases {
         let image = Arc::new(atlas_fs_core::io::block::MemTarget::new(f.build()));
-        let health = crate::mount(image.clone()).unwrap().health();
+        let reader = crate::mount(image.clone()).unwrap();
+        // A log that is not clean is said in the volume's information too.
+        let unclean = matches!(
+            reader.info().journal,
+            Some(JournalState::NotReplayed { .. })
+        );
+        assert_eq!(unclean, flag == Some(HealthFlag::UnreplayedJournal));
+        let health = reader.health();
         let mounted = crate::write::engine::mount_writable(image, Default::default());
         match flag {
             None => {

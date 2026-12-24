@@ -91,8 +91,8 @@ use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
     AllocationMap, DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileAttributes,
-    FileSystem, MAX_ALLOCATION_BUCKETS, Metadata, NodeId, NodeKind, Stream, VolumeHealth,
-    VolumeInfo, VolumeUuid, XattrInfo,
+    FileSystem, JournalState, MAX_ALLOCATION_BUCKETS, Metadata, NodeId, NodeKind, Stream,
+    VolumeHealth, VolumeInfo, VolumeUuid, XattrInfo,
 };
 use atlas_fs_core::io::block::BlockSource;
 
@@ -209,6 +209,23 @@ pub enum LogStatus {
     NotReplayed(&'static str),
 }
 
+impl LogStatus {
+    /// The same as [`VolumeInfo::journal`] says it.
+    fn journal_state(self) -> JournalState {
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        match self {
+            Self::Clean => JournalState::Clean,
+            Self::Replayed { redone, undone } => JournalState::ReplayedChanges {
+                redone: count(redone),
+                undone: count(undone),
+            },
+            Self::NotReplayed(reason) => JournalState::NotReplayed {
+                reason: reason.to_owned(),
+            },
+        }
+    }
+}
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Ntfs>();
@@ -260,6 +277,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
                 Ok(mut replayed) => {
                     replayed.log = LogStatus::Replayed { redone, undone };
                     replayed.health = fs.health;
+                    replayed.info.journal = Some(replayed.log.journal_state());
                     return Ok(replayed);
                 }
                 Err(_) => LogStatus::NotReplayed("the replayed volume does not mount"),
@@ -268,6 +286,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
         Ok(Err(why)) => LogStatus::NotReplayed(why),
         Err(_) => LogStatus::NotReplayed("the log cannot be read"),
     };
+    fs.info.journal = Some(fs.log.journal_state());
     Ok(fs)
 }
 
