@@ -302,6 +302,13 @@ fn the_new_blocks_are_flushed_before_the_record_that_names_them() {
             .rposition(|d| *d == Did::Write(record))
             .expect("the folder's record is written");
         assert!(switch > last_block, "the record was written before a block");
+        // (Counted from the first block: a leaf of the root folder, written in
+        // place later, needs no barrier.)
+        let barrier = did.get(new[0]..switch).unwrap_or_default();
+        assert!(barrier.contains(&Did::Flush), "no flush before the record");
+        // So that a later commit cannot reuse a block the old record reaches
+        // before the new record is on the disk.
+        assert_eq!(did.last(), Some(&Did::Flush), "the commit ends unflushed");
         // Nothing the old record reaches was written over: with that record
         // back, the old folder is all there.
         let at = usize::try_from(record).expect("in the image");
