@@ -48,7 +48,9 @@ const NTFS_WRITE: &[Cell] = &[
         Cell::new(F::AltStreams, L::GeneratedImages).proof("test:streams_are_written_replaced_and_removed").note("named streams of files and folders are created, replaced and removed (up to 128 an item), with crash cuts for both; Windows chkdsk was clean after a copy that wrote one (Y5 N2c), and has not judged a removal"),
         Cell::new(F::Journal, L::NotSupported).note("the writer adds no $LogFile records: it refuses an unclean log or hibernation and marks the volume dirty while it writes"),
         Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
-        Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
+        Cell::new(F::RepairInWrite, L::GeneratedImages)
+            .proof("test:the_first_write_mends_the_space_maps_and_keeps_the_old_bytes")
+            .note("clusters and MFT records marked used that nothing holds are freed, and ones in use that are marked free are marked used (`$Bitmap`, `$MFT:$BITMAP`), as chkdsk /f does, with a repair journal that keeps the old bytes first; nothing is repaired when anything else is wrong, and a volume whose space in use is marked free and cannot be repaired is then refused; `$MFTMirr` is not repaired (the mount refuses a mirror that disagrees), nor are system files' clusters marked free; judged by chkdsk on copies of two Windows-made volumes with the faults put in, repaired and cut at every write of the first change"),
 ];
 
 /// What this crate reads and writes, per feature, and how each is known.

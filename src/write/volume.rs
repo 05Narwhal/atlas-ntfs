@@ -95,6 +95,25 @@ pub fn preflight(fs: &Ntfs) -> Result<()> {
 /// accepted when `under_bitlocker` is true: only the caller knows the volume
 /// is the decrypted view of a BitLocker volume.
 fn preflight_with(fs: &Ntfs, under_bitlocker: bool) -> Result<()> {
+    before_the_space_maps(fs, under_bitlocker)?;
+    mft_bitmap_covers_used_records(fs)
+}
+
+/// The preflight of a writer that repairs: everything but the `$MFT:$BITMAP` probe, which
+/// its own scan of every record replaces. `reserved` is what BitLocker owns, when the
+/// volume is under it.
+pub(super) fn preflight_for_repair(
+    fs: &Ntfs,
+    reserved: Option<&[std::ops::Range<u64>]>,
+) -> Result<()> {
+    before_the_space_maps(fs, reserved.is_some())?;
+    match reserved {
+        Some(ranges) => fs.check_reserved_in_use(ranges),
+        None => Ok(()),
+    }
+}
+
+fn before_the_space_maps(fs: &Ntfs, under_bitlocker: bool) -> Result<()> {
     layout(fs)?;
     version_and_flags(fs)?;
     system_files_present(fs)?;
@@ -107,9 +126,7 @@ fn preflight_with(fs: &Ntfs, under_bitlocker: bool) -> Result<()> {
     }
     mirror_matches(fs)?;
     backup_boot_sector_matches(fs, under_bitlocker)?;
-    bitmap_covers_system_files(fs)?;
-    mft_bitmap_covers_used_records(fs)?;
-    Ok(())
+    bitmap_covers_system_files(fs)
 }
 
 impl Ntfs {

@@ -105,11 +105,35 @@ pub fn check_under_bitlocker(source: Arc<dyn BlockSource>) -> CheckReport {
 }
 
 fn check_with(source: Arc<dyn BlockSource>, under_bitlocker: bool) -> CheckReport {
+    run(source, under_bitlocker, Scope::All)
+}
+
+/// What a run of the check looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    All,
+    /// Everything but the two space maps, which the repair inside a write reads itself
+    /// ([`crate::write`]), and with every non-resident attribute's runs held to its size.
+    BesideSpaceMaps,
+}
+
+fn run(source: Arc<dyn BlockSource>, under_bitlocker: bool, scope: Scope) -> CheckReport {
     let mut r = CheckReport::default();
-    if let Err(e) = check_inner(source, under_bitlocker, &mut r) {
+    if let Err(e) = check_inner(source, under_bitlocker, scope, &mut r) {
         r.add(Kind::Corrupt, format!("the check could not go on: {e}"));
     }
     r
+}
+
+/// The first thing wrong with the volume that is not a fault of `$Bitmap` or `$MFT:$BITMAP`,
+/// for a writer that would mend those: with anything else wrong, a cluster or record the
+/// check cannot account for might be held by what is damaged.
+pub(crate) fn other_problems(
+    source: Arc<dyn BlockSource>,
+    under_bitlocker: bool,
+) -> Option<String> {
+    let report = run(source, under_bitlocker, Scope::BesideSpaceMaps);
+    report.problems.into_iter().next().map(|p| p.text)
 }
 
 fn raw_record(mft: &dyn BlockSource, rs: usize, n: u64) -> Result<Vec<u8>> {
@@ -368,6 +392,7 @@ fn check_secure(
 fn check_inner(
     source: Arc<dyn BlockSource>,
     under_bitlocker: bool,
+    scope: Scope,
     r: &mut CheckReport,
 ) -> Result<()> {
     let fs = mount_raw(source.clone())?;
@@ -446,7 +471,9 @@ fn check_inner(
         }
     }
     let bitmap_node = fs.ctx().load(6)?;
-    if let Some(data) = bitmap_node.data {
+    if scope == Scope::All
+        && let Some(data) = bitmap_node.data
+    {
         let src = data.source();
         let bytes = usize::try_from(total.div_ceil(8)).unwrap_or(0);
         let mut bm = vec![0u8; bytes];
@@ -470,9 +497,10 @@ fn check_inner(
     }
     // The MFT bitmap against the records in use.
     let mbm = fs.ctx().attributes(0)?;
-    if let Some(a) = mbm
-        .iter()
-        .find(|a| a.ty == attr::BITMAP && a.name.is_empty())
+    if scope == Scope::All
+        && let Some(a) = mbm
+            .iter()
+            .find(|a| a.ty == attr::BITMAP && a.name.is_empty())
     {
         let bytes = match &a.body {
             crate::node::RawBody::Resident(b) => b.to_vec(),
@@ -623,6 +651,9 @@ fn check_inner(
     for (n, f) in &files {
         check_data(r, *n, &f.rec, cs);
         check_twice(r, *n, &f.rec, &fs.upcase);
+        if scope == Scope::BesideSpaceMaps {
+            check_whole(r, *n, &f.rec, cs);
+        }
     }
     // The volume: flags, log, mirror, backup boot sector.
     if let Err(e) = crate::write::volume::mirror_matches(&fs) {
@@ -662,6 +693,36 @@ fn check_inner(
         );
     }
     Ok(())
+}
+
+/// Every non-resident attribute's extents, joined, cover its allocated size without a gap:
+/// an extent that went missing would leave its clusters looking as if nothing held them.
+fn check_whole(r: &mut CheckReport, n: u64, rec: &Rec, cs: u64) {
+    let mut groups: BTreeMap<(u32, &[u16]), Vec<&record::NonRes>> = BTreeMap::new();
+    for a in &rec.attrs {
+        if let Value::NonResident(nr) = &a.value {
+            groups.entry((a.ty, &a.name)).or_default().push(nr);
+        }
+    }
+    for ((ty, _), mut extents) in groups {
+        extents.sort_by_key(|nr| nr.start_vcn);
+        let allocated = extents.first().map_or(0, |nr| nr.allocated);
+        let mut next = 0u64;
+        let whole = extents.iter().all(|nr| {
+            nr.start_vcn == next
+                && nr.runs.iter().all(|x| {
+                    let follows = x.vcn == next;
+                    next = next.saturating_add(x.len);
+                    follows
+                })
+        });
+        if !whole || next.saturating_mul(cs) != allocated {
+            r.add(
+                Kind::Corrupt,
+                format!("record {n} attribute {ty:#x}: its runs do not cover its size"),
+            );
+        }
+    }
 }
 
 /// One attribute of a type and name (names folded), `$FILE_NAME` aside: a

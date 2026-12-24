@@ -133,6 +133,14 @@ fn write_seeds() -> Vec<(&'static str, Vec<u8>)> {
         seed.extend_from_slice(&fx.build());
         out.push((name, seed));
     }
+    // The top bit of the script length gives the run a repair journal.
+    for (name, image) in super::write::repair_tests::fuzz_volumes() {
+        let length = u16::try_from(script.len()).unwrap() | 0x8000;
+        let mut seed = length.to_le_bytes().to_vec();
+        seed.extend_from_slice(&script);
+        seed.extend_from_slice(&image);
+        out.push((name, seed));
+    }
     out
 }
 
@@ -141,11 +149,14 @@ fn write_seeds() -> Vec<(&'static str, Vec<u8>)> {
 fn write_seeds_are_valid_and_small() {
     for (name, seed) in write_seeds() {
         assert!(seed.len() <= MAX_SEED, "{name}: {} bytes", seed.len());
-        let n = usize::from(u16::from_le_bytes([seed[0], seed[1]]));
+        let n = usize::from(u16::from_le_bytes([seed[0], seed[1]]) & 0x3FFF);
         let image = seed[2 + n..].to_vec();
         let t = Arc::new(atlas_fs_core::io::block::MemTarget::new(image));
-        let fs = super::write::mount_writable(t, super::write::WriteOptions::default())
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut options = super::write::WriteOptions::default();
+        if seed[1] & 0x80 != 0 {
+            options = options.with_repair(Arc::new(super::write::repair_tests::Kept::default()));
+        }
+        let fs = super::write::mount_writable(t, options).unwrap_or_else(|e| panic!("{name}: {e}"));
         let _ = fs;
     }
 }

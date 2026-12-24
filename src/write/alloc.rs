@@ -629,6 +629,20 @@ impl ClusterMap {
         Ok(())
     }
 
+    /// Clears `free` and sets `used`, `(first, count)` stretches, for a repair of the
+    /// bitmap. Call it between operations only.
+    pub(crate) fn mend(&mut self, free: &[(u64, u64)], used: &[(u64, u64)]) -> Result<()> {
+        for &(lo, len) in free {
+            self.bits.set_range(lo, lo.saturating_add(len), false)?;
+        }
+        for &(lo, len) in used {
+            self.bits.set_range(lo, lo.saturating_add(len), true)?;
+        }
+        // Counted again when next asked for.
+        self.free = None;
+        Ok(())
+    }
+
     /// Clears the withheld frees (design §4.3 step 4) and returns how many
     /// clusters they were. The caller writes [`Self::take_dirty`] after.
     pub fn commit_frees(&mut self) -> Result<u64> {

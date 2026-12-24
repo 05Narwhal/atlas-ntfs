@@ -27,6 +27,7 @@ pub mod mft;
 pub mod names;
 pub mod ops;
 pub mod record;
+mod repair;
 mod reparse_ops;
 pub mod runs;
 pub mod stream;
@@ -59,6 +60,8 @@ mod n4_tests;
 mod n7_tests;
 #[cfg(test)]
 mod placement_tests;
+#[cfg(test)]
+pub(crate) mod repair_tests;
 #[cfg(test)]
 mod times_tests;
 #[cfg(test)]

@@ -62,6 +62,21 @@ fn usize_of(n: u64) -> Result<usize> {
     usize::try_from(n).map_err(|_| other(STRUCTURE, Location::Unspecified, "length overflows"))
 }
 
+/// Where `[offset, offset + len)` of the stream is on the volume, as `(byte offset, length)`.
+pub(crate) fn extents(
+    runs: &[Run],
+    cluster_size: u64,
+    offset: u64,
+    len: u64,
+) -> Result<Vec<(u64, u64)>> {
+    let mut out = Vec::new();
+    pieces(runs, cluster_size, offset, len, &mut |disk, _, take| {
+        out.push((disk, take));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 /// Reads `buf.len()` bytes at stream offset `offset`.
 pub fn read(
     source: &dyn BlockSource,

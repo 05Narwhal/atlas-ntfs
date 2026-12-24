@@ -35,6 +35,7 @@ use crate::Ntfs;
 use crate::runs::Run;
 use atlas_fs_core::error::{Error, Location, Result};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
+use atlas_fs_core::repair::RepairJournal;
 
 const STRUCTURE: &str = "NTFS write";
 /// Shown when an earlier commit failed half way.
@@ -58,6 +59,20 @@ pub struct WriteOptions {
     /// backup boot sector is accepted and the ranges must be in use in
     /// `$Bitmap` (design §9). `None` for a plain volume.
     pub under_bitlocker: Option<Vec<std::ops::Range<u64>>>,
+    /// Where a repair inside a write keeps what it changes. `None`: nothing is repaired.
+    /// With one, the mount reads every MFT record, and the first write mends the two space
+    /// maps (`$Bitmap`, `$MFT:$BITMAP`); see [`atlas_fs_core::repair`].
+    pub repair: Option<Arc<dyn RepairJournal>>,
+}
+
+impl WriteOptions {
+    /// Lets the writer repair the space maps inside its first write, keeping the old
+    /// bytes in `journal`.
+    #[must_use]
+    pub fn with_repair(mut self, journal: Arc<dyn RepairJournal>) -> Self {
+        self.repair = Some(journal);
+        self
+    }
 }
 
 /// One write that belongs to the commit.
@@ -174,6 +189,8 @@ pub(crate) struct Vol {
     pub pending: Option<Pending>,
     /// Batched transactions whose operations were dropped or not committed.
     pub lost: u64,
+    /// What the mount found wrong with the space maps, mended before the first write.
+    pub repair: Option<super::repair::Repair>,
 }
 
 fn runs_of(body: &RawBody) -> Option<(Vec<Run>, u64)> {
@@ -265,6 +282,7 @@ impl Vol {
             secure: None,
             pending: None,
             lost: 0,
+            repair: None,
         })
     }
 
@@ -426,6 +444,8 @@ impl Vol {
         if self.failed {
             return Err(refuse(FAILED));
         }
+        // Before anything is allocated from maps that may be wrong.
+        self.run_repair(reader)?;
         self.ensure_free_records(reader)?;
         self.txn = Txn::default();
         self.touched = false;
@@ -622,7 +642,7 @@ impl Vol {
     }
 
     /// Brings the reader up to date with what was written.
-    fn refresh(&mut self, reader: &mut Ntfs) -> Result<()> {
+    pub(super) fn refresh(&mut self, reader: &mut Ntfs) -> Result<()> {
         // The write may have taken or freed records.
         reader.records = std::sync::OnceLock::new();
         if self.mft_grew {
@@ -653,11 +673,23 @@ const _: () = {
 pub fn mount_writable(target: Arc<dyn BlockTarget>, opts: WriteOptions) -> Result<NtfsWrite> {
     let source: Arc<dyn BlockSource> = target.clone();
     let reader = crate::mount_raw(source)?;
-    match &opts.under_bitlocker {
-        Some(reserved) => reader.check_writable_under_bitlocker(reserved)?,
-        None => reader.check_writable()?,
-    }
+    let under_bitlocker = opts.under_bitlocker.is_some();
+    let repair = match &opts.repair {
+        // The repair's scan reads every record, and decides about `$MFT:$BITMAP` itself.
+        Some(journal) => {
+            super::volume::preflight_for_repair(&reader, opts.under_bitlocker.as_deref())?;
+            super::repair::plan(&reader, Arc::clone(journal), under_bitlocker)?
+        }
+        None => {
+            match &opts.under_bitlocker {
+                Some(reserved) => reader.check_writable_under_bitlocker(reserved)?,
+                None => reader.check_writable()?,
+            }
+            None
+        }
+    };
     let mut vol = Vol::open(target, &reader, opts)?;
+    vol.repair = repair;
     vol.dos_names = super::dos::volume_makes_dos_names(&reader)?;
     vol.probe_extend(&reader)?;
     Ok(NtfsWrite {

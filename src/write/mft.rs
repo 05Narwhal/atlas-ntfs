@@ -180,6 +180,19 @@ impl RecordMap {
         Ok(())
     }
 
+    /// Marks `free` records free and `used` ones in use, for a repair of the bitmap. Call
+    /// it between operations only.
+    pub(crate) fn mend(&mut self, free: &[u64], used: &[u64]) -> Result<()> {
+        for &n in free {
+            self.bits.set_range(n, n.saturating_add(1), false)?;
+            self.hint = self.hint.min(n.max(FIRST_FILE));
+        }
+        for &n in used {
+            self.bits.set_range(n, n.saturating_add(1), true)?;
+        }
+        Ok(())
+    }
+
     /// Clears the withheld frees; returns how many.
     pub fn commit_frees(&mut self) -> Result<usize> {
         let list = std::mem::take(&mut self.withheld);

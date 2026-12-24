@@ -23,9 +23,30 @@ use std::sync::Arc;
 use atlas_fs_core::fs::{
     FileAttributes, FileSystem, FileSystemWrite, LinkKind, NewTimes, NodeId,
 };
+use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::io::block::MemTarget;
+use atlas_fs_core::repair::{RepairJournal, Saved};
 use atlas_ntfs as ntfs;
 use libfuzzer_sys::fuzz_target;
+
+/// Keeps nothing; a full one refuses the bytes.
+#[derive(Debug)]
+struct Journal {
+    full: bool,
+}
+
+impl RepairJournal for Journal {
+    fn save(&self, _: &str, _: &[Saved]) -> Result<()> {
+        if self.full {
+            return Err(Error::ReadOnly {
+                reason: "full".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn note(&self, _: &str, _: &str) {}
+}
 
 /// Steps of a script that run.
 const MAX_STEPS: usize = 200;
@@ -39,12 +60,18 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let n = usize::from(u16::from_le_bytes([head[0], head[1]]));
+    // The two top bits of the length ask for a repair journal, and for one that fails.
+    let (repair, full) = (n & 0x8000 != 0, n & 0x4000 != 0);
+    let n = n & 0x3FFF;
     let Some((script, image)) = rest.split_at_checked(n.min(rest.len())) else {
         return;
     };
     let target = Arc::new(MemTarget::new(image.to_vec()));
-    let Ok(fs) = ntfs::write::mount_writable(target.clone(), ntfs::write::WriteOptions::default())
-    else {
+    let mut options = ntfs::write::WriteOptions::default();
+    if repair {
+        options = options.with_repair(Arc::new(Journal { full }));
+    }
+    let Ok(fs) = ntfs::write::mount_writable(target.clone(), options) else {
         return;
     };
     let mut ids: Vec<NodeId> = vec![fs.root()];
