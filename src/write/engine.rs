@@ -83,6 +83,8 @@ pub(crate) enum Step {
     /// attribute list, an index bitmap): the runs as they stand after this
     /// transaction extended the attribute.
     Runs(Arc<Vec<Run>>, u64, Vec<u8>),
+    /// What was written so far reaches the disk before what follows.
+    Flush,
 }
 
 /// A file as the operation sees it: base and extension records merged.
@@ -609,6 +611,7 @@ impl Vol {
                         mirror.insert(*n, bytes.clone());
                     }
                 }
+                Step::Flush => self.flush()?,
             }
         }
         self.flush()?;

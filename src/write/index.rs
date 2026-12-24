@@ -30,6 +30,13 @@
 //! * a root with only an end entry whose single block fits the root again
 //!   collapses back into the record.
 //!
+//! A crash must never leave a half-changed tree. A batch that moves entries
+//! between nodes (a split, a merge, a predecessor moving up) therefore changes
+//! **no block the tree on disk reaches**: every changed block that was already
+//! there gets a new VCN, up to the root, so that writing the record switches
+//! from the old tree to the new one in one step ([`Changes::aside`]). A batch
+//! that only edits leaves in place keeps their VCNs.
+//!
 //! A writer that returned an error is poisoned: its tree may be half
 //! changed in memory, so every later call says `ReadOnly` and the caller
 //! drops it and reloads from disk (nothing was written).
@@ -299,6 +306,10 @@ pub struct Changes {
     /// True when the root points at blocks (the "large index" flag), so the
     /// folder needs `$INDEX_ALLOCATION` and `$BITMAP`.
     pub large: bool,
+    /// True when none of `blocks` is reached by the tree on disk: the caller
+    /// writes them before the record, and writes the index `$BITMAP` where the
+    /// old record does not reach it either.
+    pub aside: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +318,8 @@ struct Node {
     end_sub: Option<u64>,
     usn: u16,
     dirty: bool,
+    /// Made by this batch: the tree on disk does not reach it.
+    fresh: bool,
 }
 
 impl Node {
@@ -316,6 +329,7 @@ impl Node {
             end_sub: None,
             usn: 0,
             dirty: true,
+            fresh: true,
         }
     }
 
@@ -360,6 +374,21 @@ struct Out {
     split: Option<Entry>,
 }
 
+/// Points `node`'s entries at where their sub-nodes now are.
+fn repoint(node: &mut Node, moved: &HashMap<u64, u64>) {
+    for sub in node
+        .entries
+        .iter_mut()
+        .filter_map(|e| e.sub.as_mut())
+        .chain(node.end_sub.as_mut())
+    {
+        if let Some(&new) = moved.get(sub) {
+            *sub = new;
+            node.dirty = true;
+        }
+    }
+}
+
 /// The writer of one index.
 pub struct IndexWriter<S: IndexStore> {
     store: S,
@@ -384,6 +413,11 @@ pub struct IndexWriter<S: IndexStore> {
     /// (at the end or the start: keep the old part full, as appending to a
     /// folder in name order would otherwise leave every block half empty).
     hint: Option<usize>,
+    /// Entries have moved between nodes since the last `finish`.
+    structural: bool,
+    /// Write the next changes in place even if they are structural (the volume
+    /// has no room for a second copy).
+    in_place: bool,
 }
 
 // Which rare paths ran (test builds count them so the model tests can
@@ -540,6 +574,8 @@ impl<S: IndexStore> IndexWriter<S> {
             freed: Vec::new(),
             failed: false,
             hint: None,
+            structural: false,
+            in_place: false,
         })
     }
 
@@ -653,6 +689,7 @@ impl<S: IndexStore> IndexWriter<S> {
             }
         };
         self.set_bit(block, true)?;
+        self.structural = true;
         Ok(self.vcn_of(block))
     }
 
@@ -662,6 +699,7 @@ impl<S: IndexStore> IndexWriter<S> {
         self.cache.remove(&vcn);
         self.withheld.insert(block);
         self.freed.push(vcn);
+        self.structural = true;
         Ok(())
     }
 
@@ -756,6 +794,7 @@ impl<S: IndexStore> IndexWriter<S> {
             end_sub,
             usn: 0,
             dirty: false,
+            fresh: false,
         })
     }
 
@@ -1022,6 +1061,7 @@ impl<S: IndexStore> IndexWriter<S> {
                     end_sub: median.sub,
                     usn: 0,
                     dirty: true,
+                    fresh: true,
                 };
                 median.sub = Some(left_vcn);
                 self.cache.insert(left_vcn, left);
@@ -1039,6 +1079,7 @@ impl<S: IndexStore> IndexWriter<S> {
             end_sub: self.root.end_sub.take(),
             usn: 0,
             dirty: true,
+            fresh: true,
         };
         self.cache.insert(x, node);
         self.root.end_sub = Some(x);
@@ -1129,6 +1170,8 @@ impl<S: IndexStore> IndexWriter<S> {
         // An interior entry: its predecessor takes its place.
         let child = self.child_at(at, pos)?;
         let (pred, emptied) = self.pop_last(At::Block(child), depth.saturating_add(1), pending)?;
+        // The predecessor leaves a leaf and arrives here.
+        self.structural = true;
         let n = self.node_mut(at);
         n.dirty = true;
         let removed = match (pred, emptied) {
@@ -1483,8 +1526,8 @@ impl<S: IndexStore> IndexWriter<S> {
         self.guard(|w| w.finish_inner())
     }
 
-    fn finish_inner(&mut self) -> Result<Changes> {
-        // Children before parents: a post-order walk over cached nodes.
+    /// The loaded blocks, children before parents.
+    fn cached_order(&self) -> Result<Vec<u64>> {
         let mut order = Vec::new();
         let mut stack = vec![(At::Root, 0usize, false)];
         while let Some((at, depth, visited)) = stack.pop() {
@@ -1515,7 +1558,72 @@ impl<S: IndexStore> IndexWriter<S> {
                 }
             }
         }
-        let mut changes = Changes::default();
+        Ok(order)
+    }
+
+    /// Blocks the next `finish` would append past the allocation to write the
+    /// changed tree aside (0 when the changes are not structural).
+    pub fn aside_blocks(&self) -> Result<u64> {
+        if !self.structural {
+            return Ok(0);
+        }
+        let mut moving: HashSet<u64> = HashSet::new();
+        for vcn in self.cached_order()? {
+            let Some(n) = self.cache.get(&vcn) else {
+                continue;
+            };
+            let children = n.entries.iter().filter_map(|e| e.sub).chain(n.end_sub);
+            if !n.fresh && (n.dirty || children.into_iter().any(|c| moving.contains(&c))) {
+                moving.insert(vcn);
+            }
+        }
+        let free = (0..self.blocks_total)
+            .filter(|&b| !self.bit(b) && !self.withheld.contains(&b))
+            .count() as u64;
+        Ok((moving.len() as u64).saturating_sub(free))
+    }
+
+    /// Makes the next `finish` overwrite blocks where they are, as a volume
+    /// too full for a second copy needs. A crash in that commit can damage the
+    /// index.
+    pub fn keep_in_place(&mut self) {
+        self.in_place = true;
+    }
+
+    /// Gives every changed block the tree on disk reaches a new VCN, and so on
+    /// up to the root.
+    fn move_aside(&mut self) -> Result<()> {
+        let mut moved: HashMap<u64, u64> = HashMap::new();
+        for vcn in self.cached_order()? {
+            let Some(mut node) = self.cache.remove(&vcn) else {
+                continue;
+            };
+            repoint(&mut node, &moved);
+            if !node.dirty || node.fresh {
+                self.cache.insert(vcn, node);
+                continue;
+            }
+            // Allocated while the old block is still marked, so never itself.
+            let new = self.alloc_block()?;
+            self.free_block(vcn)?;
+            node.fresh = true;
+            self.cache.insert(new, node);
+            moved.insert(vcn, new);
+        }
+        repoint(&mut self.root, &moved);
+        Ok(())
+    }
+
+    fn finish_inner(&mut self) -> Result<Changes> {
+        let aside = self.structural && !self.in_place;
+        if aside {
+            self.move_aside()?;
+        }
+        let order = self.cached_order()?;
+        let mut changes = Changes {
+            aside,
+            ..Changes::default()
+        };
         for vcn in order {
             let dirty = self.cache.get(&vcn).is_some_and(|n| n.dirty);
             if !dirty {
@@ -1547,6 +1655,11 @@ impl<S: IndexStore> IndexWriter<S> {
         changes.freed = std::mem::take(&mut self.freed);
         changes.large = self.root.end_sub.is_some();
         self.withheld.clear();
+        self.structural = false;
+        self.in_place = false;
+        for n in self.cache.values_mut() {
+            n.fresh = false;
+        }
         Ok(changes)
     }
 

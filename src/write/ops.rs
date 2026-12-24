@@ -1400,6 +1400,7 @@ impl Vol {
     /// Encodes every changed folder index into its record and the writes of
     /// its blocks and bitmap (design §5.4).
     pub(crate) fn finish_indexes(&mut self) -> Result<()> {
+        let before = self.txn.steps.len();
         let dirs: Vec<u64> = self.txn.dirs.keys().copied().collect();
         for n in dirs {
             let Some(d) = self.txn.dirs.remove(&n) else {
@@ -1409,6 +1410,19 @@ impl Vol {
         }
         for d in std::mem::take(&mut self.txn.secure_indexes) {
             self.finish_index(SECURE_RECORD, d)?;
+        }
+        // The blocks no record on disk reaches yet must be there before the
+        // record that does: a drive may otherwise keep them in another order.
+        let early: BTreeSet<u8> = self
+            .txn
+            .steps
+            .iter()
+            .skip(before)
+            .map(|(p, _)| *p)
+            .filter(|&p| p == P_NEW_BLOCKS || p == P_SECURE_BLOCKS)
+            .collect();
+        for p in early {
+            self.txn.steps.push((p, Step::Flush));
         }
         Ok(())
     }
@@ -1431,6 +1445,20 @@ impl Vol {
             root_limit_of(&l.rec, self.rs)?
         };
         d.w.fit_root(limit)?;
+        // A volume too full for a second copy of the changed blocks must still
+        // be able to delete: that commit writes them in place. Anything that
+        // adds fails with "no space" instead.
+        if !d.adds {
+            let blocks = d.w.aside_blocks()?;
+            // One cluster more than the blocks need, for a bitmap outside the
+            // record.
+            if blocks > 0
+                && blocks.saturating_mul(bs).div_ceil(cs).saturating_add(1)
+                    > self.clusters.free_clusters()?
+            {
+                d.w.keep_in_place();
+            }
+        }
         let ch = d.w.finish()?;
         // `$Extend`'s view indexes: after the records, whatever changed.
         let view = iname == "$R" || iname == "$O";
@@ -1446,7 +1474,7 @@ impl Vol {
         let new_folder = self.txn.files.get(&n).is_some_and(|l| l.prio == P_NEW);
         let block_prio = match (secure, d.adds) {
             (true, _) => P_SECURE_BLOCKS,
-            _ if new_folder => P_NEW_BLOCKS,
+            _ if new_folder || ch.aside => P_NEW_BLOCKS,
             _ if view => P_VIEWS,
             (false, true) => 10,
             (false, false) => P_REMOVES,
@@ -1509,6 +1537,11 @@ impl Vol {
                 set_resident(rec, attr::BITMAP, &iname, bm)?;
             } else {
                 let mut bruns = existing.map(|m| m.runs).unwrap_or_default();
+                // The bitmap the record on disk points at is not written over:
+                // the new one gets clusters of its own.
+                if ch.aside {
+                    self.txn.free_runs.append(&mut bruns);
+                }
                 let have = clusters_of(&bruns);
                 let need = (bm.len() as u64).div_ceil(cs);
                 if need > have {
@@ -1528,8 +1561,19 @@ impl Vol {
                         len,
                     )),
                 )?;
-                // New bits set and freed bits still set go first; the
-                // final bitmap goes after the record.
+                if ch.aside {
+                    self.txn
+                        .steps
+                        .push((block_prio, Step::Runs(Arc::new(bruns), 0, bm)));
+                    for b in ch.blocks {
+                        self.txn
+                            .steps
+                            .push((block_prio, Step::Runs(runs.clone(), b.offset, b.bytes)));
+                    }
+                    return Ok(());
+                }
+                // Written over where it is: new bits set and freed bits still
+                // set go first, the final bitmap goes after the record.
                 let mut union = bm.clone();
                 if d.old_bitmap.len() > union.len() {
                     union.resize(d.old_bitmap.len(), 0);

@@ -663,9 +663,11 @@ fn blocks_have_fixups_flags_and_rising_sequence_numbers() {
     // The root's fixed header fields survive a reopen and another write.
     let mut w2 = d.open(400);
     assert_eq!(w2.collation(), Collation::FileName);
-    w2.insert(file_entry("another", 1000)).unwrap();
+    // The same key again: no split, so the leaf is written where it is.
+    assert!(w2.replace(file_entry("entry0000b", 1000)).unwrap());
     let c3 = w2.finish().unwrap();
-    assert!(c3.root.is_none(), "a leaf insert leaves the root alone");
+    assert!(!c3.aside);
+    assert!(c3.root.is_none(), "a leaf write leaves the root alone");
     let root = d.root.clone();
     assert_eq!(u32::from_le_bytes(root[8..12].try_into().unwrap()), 4096);
     assert_eq!(u32::from_le_bytes(root[0..4].try_into().unwrap()), 0x30);

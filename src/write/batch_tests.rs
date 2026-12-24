@@ -365,9 +365,8 @@ fn fragment_mft(fs: &NtfsWrite, past: usize) -> usize {
 }
 
 /// Every write of 64 creates that include one growth of an `$MFT` whose list is
-/// already outside record 0. Each cut mounts, and nothing is wrong outside the
-/// index of the big folder the files go in: a cut inside an index split of a
-/// folder that size leaves that index damaged, with or without a growth.
+/// already outside record 0. Each cut mounts and leaves leaks and orphans at
+/// worst, the index of the big folder the files go in included.
 #[test]
 #[ignore = "minutes in a debug build: cargo test --release --lib a_cut_while_a_fragmented -- --ignored"]
 fn a_cut_while_a_fragmented_mft_grows_leaves_the_mft_whole() {
@@ -396,7 +395,7 @@ fn a_cut_while_a_fragmented_mft_grows_leaves_the_mft_whole() {
         let image = mem.snapshot();
         for p in crate::check::check(Arc::new(MemTarget::new(image.clone()))).problems {
             assert!(
-                matches!(p.kind, Kind::Leak | Kind::Orphan) || p.text.starts_with("folder "),
+                matches!(p.kind, Kind::Leak | Kind::Orphan),
                 "cut {n} of {total}: {}",
                 p.text
             );
