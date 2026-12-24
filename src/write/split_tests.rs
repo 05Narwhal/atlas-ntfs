@@ -339,3 +339,138 @@ fn a_full_volume_can_still_delete_from_a_deep_index() {
     let report = crate::check::check(Arc::new(MemTarget::new(t.snapshot())));
     assert!(report.is_crash_safe(), "{:?}", report.problems);
 }
+
+/// The names of `from..to`, in the order the folder keeps them.
+fn sorted(from: usize, to: usize) -> Vec<String> {
+    let mut all: Vec<String> = (from..to).map(name).collect();
+    all.sort();
+    all
+}
+
+type Op = fn(&NtfsWrite, NodeId) -> bool;
+
+fn remove_names(fs: &NtfsWrite, big: NodeId, names: &[String]) -> bool {
+    fs.batch(&mut |w| {
+        for n in names {
+            if let Some(node) = fs.lookup(big, n)? {
+                w.remove(node)?;
+            }
+        }
+        Ok(())
+    })
+    .is_ok()
+}
+
+/// Crash cuts of splits and merges on a volume Windows made (the release bar):
+/// the images are written as whole VHDs for `chkdsk`. `Y5_N_NTFS_BASE=<fixed
+/// VHD made by Windows>`, `Y5_N_NTFS_CUTS=<folder for the images>`.
+#[test]
+#[ignore = "needs a Windows-made base: set Y5_N_NTFS_BASE and Y5_N_NTFS_CUTS"]
+fn index_cuts_on_a_windows_base_leave_images_for_chkdsk() {
+    let (Ok(base), Ok(out)) = (
+        std::env::var("Y5_N_NTFS_BASE"),
+        std::env::var("Y5_N_NTFS_CUTS"),
+    ) else {
+        return;
+    };
+    std::fs::create_dir_all(&out).expect("the folder");
+    let file = std::fs::read(base).expect("the VHD reads");
+    let at = (0..file.len().min(16 << 20) / 512)
+        .map(|i| i * 512)
+        .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))
+        .expect("an NTFS boot sector");
+    let word = |from: usize, n: usize| {
+        file[at + from..at + from + n]
+            .iter()
+            .rev()
+            .fold(0u64, |v, &b| (v << 8) | u64::from(b))
+    };
+    let len = usize::try_from((word(0x28, 8) + 1) * word(0x0B, 2)).expect("fits");
+    // Deep enough for blocks below blocks, on a real volume.
+    let prepared = {
+        let mem = Arc::new(MemTarget::new(file[at..at + len].to_vec()));
+        let fs = mount_writable(mem.clone(), opts()).expect("mounts");
+        let big = fs
+            .create_dir(fs.root(), "big", &NewTimes::default())
+            .expect("creates");
+        fs.batch(&mut |w| {
+            for i in 0..400 {
+                add(w, big, i)?;
+            }
+            Ok(())
+        })
+        .expect("fills");
+        fs.close().expect("closes");
+        mem.snapshot()
+    };
+    let ops: [(&str, BTreeSet<String>, Op); 4] = [
+        ("split-batch", all(400), |fs, big| {
+            fs.batch(&mut |w| {
+                for i in 400..460 {
+                    add(w, big, i)?;
+                }
+                Ok(())
+            })
+            .is_ok()
+        }),
+        ("split-single", all(400), |fs, big| {
+            (400..420).all(|i| add(fs, big, i).is_ok())
+        }),
+        (
+            "remove-third",
+            (0..400).filter(|i| i % 3 != 0).map(name).collect(),
+            |fs, big| {
+                let gone: Vec<String> = (0..400).step_by(3).map(name).collect();
+                remove_names(fs, big, &gone)
+            },
+        ),
+        // Neighbours in the sort order: whole leaves empty.
+        (
+            "empty-leaves",
+            sorted(0, 400).split_off(60).into_iter().collect(),
+            |fs, big| remove_names(fs, big, &sorted(0, 400)[..60]),
+        ),
+    ];
+    for (label, keep, op) in ops {
+        let run = |left: i64| {
+            let mem = Arc::new(MemTarget::new(prepared.clone()));
+            let cut = Arc::new(Cut {
+                inner: mem.clone(),
+                left: AtomicI64::new(i64::MAX / 2),
+                writes: AtomicI64::new(0),
+            });
+            let fs = mount_writable(cut.clone(), opts()).expect("mounts");
+            let big = fs
+                .lookup(fs.root(), "big")
+                .expect("reads")
+                .expect("the folder");
+            cut.writes.store(0, Ordering::SeqCst);
+            cut.left.store(left, Ordering::SeqCst);
+            let ok = op(&fs, big);
+            (ok, cut.writes.load(Ordering::SeqCst), mem)
+        };
+        let (ok, total, _) = run(i64::MAX / 2);
+        assert!(ok, "{label}: the uncut run succeeds");
+        // Spread over the commit, the end of it (the switch) included.
+        let mut picks: Vec<i64> = (1..8).map(|k| total * k / 8).collect();
+        picks.extend([total - 3, total - 2, total - 1, total]);
+        picks.sort_unstable();
+        picks.dedup();
+        for n in picks {
+            let (_, _, mem) = run(n);
+            let image = mem.snapshot();
+            let report = crate::check::check(Arc::new(MemTarget::new(image.clone())));
+            assert!(
+                report.is_crash_safe(),
+                "{label} cut {n} of {total}: {:?}",
+                report.problems
+            );
+            let lost = keep.difference(&names(&image)).count();
+            assert_eq!(lost, 0, "{label} cut {n} of {total}");
+            let mut whole = file.clone();
+            whole[at..at + len].copy_from_slice(&image);
+            std::fs::write(format!("{out}/{label}-{n:05}.vhd"), whole).expect("writes");
+        }
+        println!("{label}: {total} writes");
+    }
+}
