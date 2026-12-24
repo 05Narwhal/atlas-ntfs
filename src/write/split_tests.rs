@@ -701,7 +701,7 @@ fn half_a_million_files_fit_a_2_gib_windows_volume() {
         assert_eq!(files.len(), 10_000);
         for (name, node) in files {
             let i: usize = name[1..].parse().expect("a number");
-            let body: &[u8] = if i % 20 == 0 { &data } else { b"x" };
+            let body: &[u8] = if i.is_multiple_of(20) { &data } else { b"x" };
             let content = fs.open(node, Stream::Data).expect("opens");
             assert_eq!(content.len(), body.len() as u64, "{name}");
             content.read_at(0, &mut got[..body.len()]).expect("reads");
