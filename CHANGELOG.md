@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: a crash while a folder's index split or merged could leave the index damaged and names of files that were already there gone. An update that changes the tree below its root now writes the changed blocks where the old tree does not reach, flushes them, and switches to them with the folder's record. On a full volume, where there is no room for a second copy, a removal still updates in place.
+- Fixed: a folder record with little room left for its index root could be given an impossible root size, and the write failed with "index root room".
+- Fixed: past its reserved zone `$MFT` grew 64 records at a time into whatever was free, so about 2,300 runs filled all eight extension records and the writer stopped with "MFT full" on a mostly empty volume. The zone now follows the end of `$MFT`, a growth is in proportion to its size, and the zone set at mount is an eighth of the volume.
+- API: `write::mft::GrowParams` has a field `add` (the records a growth adds) and `write::index::Changes` a field `aside`.
 - `VolumeInfo::journal` says what the mount made of `$LogFile` (clean, replayed with its change counts, or not replayed and why).
 - `FileSystem::capabilities`, `volume_uuid` (the 64-bit serial), `link_count` (names that are not DOS names) and `health`: the mount runs the write mount's checks of the volume's state and keeps what they say, a volume read through a replay included.
 
