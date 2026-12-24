@@ -434,3 +434,96 @@ fn a_fragmented_mft_keeps_its_non_resident_attribute_list() {
     );
     assert_clean_since(&t, &baseline_of(&fixture));
 }
+
+/// Runs of `$MFT`'s data.
+fn mft_runs(fs: &NtfsWrite) -> usize {
+    fs.lock().mft_runs.len()
+}
+
+/// Files whose data is placed while `$MFT` grows far past its first zone: the
+/// zone moves with its end, so it stays in a few runs (Y5 N6b: 16 clusters a
+/// run filled all eight extension records, "MFT full", on a volume 77% free).
+#[test]
+fn a_big_mft_grows_in_few_runs() {
+    let t = Arc::new(MemTarget::new(small().build()));
+    let fs = mount_writable(t.clone(), opts()).expect("mounts");
+    let many = fs
+        .create_dir(fs.root(), "many", &NewTimes::default())
+        .expect("creates");
+    fs.batch(&mut |w| {
+        // Too long for the record: each takes a cluster as it is created,
+        // between one growth of `$MFT` and the next.
+        for i in 0..3000 {
+            add(w, many, &format!("m{i:05}"), &[1u8; 1000])?;
+        }
+        Ok(())
+    })
+    .expect("creates them all");
+    // With the zone left where the mount put it: over 25 runs.
+    assert!(mft_runs(&fs) <= 8, "{} runs", mft_runs(&fs));
+    fs.close().expect("closes");
+    assert_clean_since(&t, &baseline_of(&small()));
+}
+
+/// Every write of creates that include one growth by more than 64 records.
+/// Each cut mounts and leaves leaks and orphans at worst.
+#[test]
+fn a_cut_while_the_mft_grows_by_many_records_leaves_it_whole() {
+    let base = {
+        let t = Arc::new(MemTarget::new(small().build()));
+        let fs = mount_writable(t.clone(), opts()).expect("mounts");
+        let many = fs
+            .create_dir(fs.root(), "many", &NewTimes::default())
+            .expect("creates");
+        fs.batch(&mut |w| {
+            for i in 0..2200 {
+                add(w, many, &format!("m{i:05}"), b"")?;
+            }
+            Ok(())
+        })
+        .expect("fills");
+        fs.close().expect("closes");
+        t.snapshot()
+    };
+    let records = |mem: &Arc<MemTarget>| crate::mount_raw(mem.clone()).expect("reads").mft.len();
+    let run = |left: i64| {
+        let mem = Arc::new(MemTarget::new(base.clone()));
+        let cut = Arc::new(Cut {
+            inner: mem.clone(),
+            left: AtomicI64::new(i64::MAX / 2),
+            writes: AtomicI64::new(0),
+        });
+        let fs = mount_writable(cut.clone(), opts()).expect("mounts");
+        let many = find(&fs, fs.root(), "many").expect("many");
+        cut.writes.store(0, Ordering::SeqCst);
+        cut.left.store(left, Ordering::SeqCst);
+        let before = records(&mem);
+        // Until the free records run out and `$MFT` grows.
+        let mut grown = 0;
+        for i in 0..200 {
+            if add(&fs, many, &format!("late{i:03}"), b"").is_err() {
+                break;
+            }
+            grown = records(&mem) - before;
+            if grown > 0 {
+                break;
+            }
+        }
+        (cut.writes.load(Ordering::SeqCst), grown, mem)
+    };
+    let (total, grown, _) = run(i64::MAX / 2);
+    assert!(grown > 64 * 1024, "grew by {grown} bytes of records");
+    // The last writes are the growth and the create after it.
+    for n in (total - 40).max(0)..total {
+        let (_, _, mem) = run(n);
+        let image = mem.snapshot();
+        for p in crate::check::check(Arc::new(MemTarget::new(image.clone()))).problems {
+            assert!(
+                matches!(p.kind, Kind::Leak | Kind::Orphan),
+                "cut {n} of {total}: {}",
+                p.text
+            );
+        }
+        crate::mount(Arc::new(MemTarget::new(image))).expect("mounts after a cut");
+    }
+}

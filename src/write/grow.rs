@@ -40,6 +40,15 @@ fn runs_of(recs: &[Rec], ty: u32) -> Vec<Run> {
         .collect()
 }
 
+/// The cluster after `$MFT`'s last one, as `growth` lays it out.
+fn end_of(growth: &mft::Growth) -> u64 {
+    runs_of(&growth.placed.records, attr::DATA)
+        .iter()
+        .rev()
+        .find_map(|r| r.lcn.map(|l| l.saturating_add(r.len)))
+        .unwrap_or(0)
+}
+
 impl Vol {
     /// Grows `$MFT` when fewer than [`FREE_RECORDS_WANTED`] records are free.
     pub(crate) fn ensure_free_records(&mut self, reader: &RwLock<Ntfs>) -> Result<()> {
@@ -96,6 +105,8 @@ impl Vol {
             Ok((flags & 1 != 0, u16::from_le_bytes([b[0x10], b[0x11]])))
         };
         let up = self.up.clone();
+        let free = self.clusters.free_clusters()?.saturating_mul(cs);
+        let add = mft::growth_size(self.records.records(), rs as u64, free);
         let growth = mft::grow(
             l.rec,
             GrowParams {
@@ -103,11 +114,15 @@ impl Vol {
                 cluster_size: cs,
                 upcase: &up,
                 reuse: l.exts,
+                add,
             },
             &mut self.clusters,
             &mut self.records,
             &mut header,
         )?;
+        // The space after `$MFT` stays the reserved zone, so that the next
+        // growth finds it free.
+        self.clusters.reserve_zone(end_of(&growth));
         // From here on a failure leaves a half-grown MFT: poison the writer.
         let r = self.write_growth(growth, &l.list_runs);
         if r.is_err() {
@@ -138,9 +153,18 @@ impl Vol {
         for (off, bytes) in &g.bitmap_write {
             stream::write(&*self.target, &self.mbitmap_runs, self.cs, *off, bytes)?;
         }
-        let zeros = vec![0u8; self.rs];
-        for n in g.new_records.clone() {
-            self.write_record_at(n, &zeros)?;
+        // The new records, all zero, in large writes.
+        let rs = self.rs as u64;
+        let zeros = vec![0u8; 1 << 20];
+        let end = g.new_records.end.saturating_mul(rs);
+        let mut at = g.new_records.start.saturating_mul(rs);
+        while at < end {
+            let chunk = usize::try_from(end.saturating_sub(at))
+                .unwrap_or(usize::MAX)
+                .min(zeros.len());
+            let piece = zeros.get(..chunk).unwrap_or(&zeros);
+            stream::write(&*self.target, &self.mft_runs, self.cs, at, piece)?;
+            at = at.saturating_add(chunk as u64);
         }
         // A list too long for record 0 has clusters of its own.
         if let Some(list) = g.placed.list {

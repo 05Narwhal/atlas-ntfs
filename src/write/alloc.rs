@@ -380,8 +380,13 @@ impl ClusterMap {
         self.bits.force_used(lo, lo.saturating_add(len))
     }
 
-    /// Sets the MFT zone: `len` clusters from `start`, as Windows reserves
-    /// after `$MFT` (an eighth of the volume).
+    /// Reserves the MFT zone after `$MFT`'s last cluster, as Windows does.
+    pub fn reserve_zone(&mut self, mft_end: u64) {
+        let (start, end) = Self::default_zone(mft_end, self.total);
+        self.set_zone(start, end.saturating_sub(start));
+    }
+
+    /// Sets the MFT zone: `len` clusters from `start`.
     pub fn set_zone(&mut self, start: u64, len: u64) {
         let end = start.saturating_add(len).min(self.total);
         self.zone = (start.min(end), end);
@@ -596,7 +601,27 @@ impl ClusterMap {
 
     /// `n` clusters for `$MFT`'s growth: the MFT zone first.
     pub fn alloc_mft(&mut self, n: u64) -> Result<Vec<Run>> {
-        self.allocate(n, true)
+        // The next-fit place of everything else stays where it was: moved to
+        // `$MFT`'s end, data would be put just past the zone, where `$MFT`
+        // grows next.
+        let hint = self.hint;
+        let runs = self.allocate(n, true);
+        self.hint = hint;
+        runs
+    }
+
+    /// `n` clusters for `$MFT` in one run, the MFT zone first, or `None` when
+    /// no free run is that long.
+    pub fn alloc_mft_run(&mut self, n: u64) -> Result<Option<Vec<Run>>> {
+        let hint = self.hint;
+        for windows in [vec![self.zone], self.windows(hint, true)] {
+            if let Some(s) = self.contiguous(n, &windows)? {
+                let runs = self.take(&[(s, n)]);
+                self.hint = hint;
+                return runs.map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// Withholds `runs` (the sparse ones are skipped) until

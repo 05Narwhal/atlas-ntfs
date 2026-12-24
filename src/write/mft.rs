@@ -11,8 +11,9 @@
 //!   0xFFFF to 1) **when it is handed out**: that is the one place the number
 //!   goes up, so a delete never touches it. Frees are withheld until
 //!   [`RecordMap::commit_frees`] (design §4.3 step 4), as for clusters.
-//! * [`grow`] adds 64 records to `$MFT`: more clusters for its `$DATA` from the
-//!   MFT zone first, the bitmap covering them, and record 0 (with its
+//! * [`grow`] adds records to `$MFT` (at least 64, more for a big one): more
+//!   clusters for its `$DATA` from the MFT zone first, in one run while one that
+//!   long is free, the bitmap covering them, and record 0 (with its
 //!   extension records in 16 to 23 when the run list no longer fits) laid out
 //!   again. It changes memory only: the caller writes what [`Growth`] lists in
 //!   the order of design §4.3.
@@ -41,8 +42,29 @@ const STRUCTURE: &str = "NTFS $MFT";
 pub const FIRST_FILE: u64 = 24;
 /// The records kept for `$MFT`'s own extension records.
 pub const EXTENSION_SLOTS: Range<u64> = 16..24;
-/// Records added by one growth.
+/// The fewest records a growth adds; every growth adds a multiple of it.
 pub const GROW_RECORDS: u64 = 64;
+/// The most bytes of records one growth adds.
+const GROW_MAX_BYTES: u64 = 32 << 20;
+
+/// How many records to add to an `$MFT` of `records`, on a volume with
+/// `free_bytes` free: a sixteenth of what it has, so that the number of its
+/// runs grows slowly (a fixed 64 filled the extension records at a few
+/// hundred thousand files), but no more than a sixteenth of the free space.
+pub(crate) fn growth_size(records: u64, record_size: u64, free_bytes: u64) -> u64 {
+    let most = (free_bytes / 16)
+        .min(GROW_MAX_BYTES)
+        .checked_div(record_size)
+        .unwrap_or(0);
+    whole_growths((records / 16).min(most))
+}
+
+/// `records` rounded down to a multiple of [`GROW_RECORDS`], at least one.
+fn whole_growths(records: u64) -> u64 {
+    (records / GROW_RECORDS)
+        .saturating_mul(GROW_RECORDS)
+        .max(GROW_RECORDS)
+}
 
 /// A savepoint of a [`RecordMap`].
 #[derive(Debug, Clone, Copy)]
@@ -263,6 +285,9 @@ pub struct GrowParams<'a> {
     pub upcase: &'a Upcase,
     /// The extension records record 0 has now, `(number, sequence)`.
     pub reuse: Vec<(u64, u16)>,
+    /// Records to add, a multiple of [`GROW_RECORDS`] ([`growth_size`]); fewer
+    /// are added when no free run is long enough for them.
+    pub add: u64,
 }
 
 fn unnamed(a: &Attr, ty: u32) -> bool {
@@ -294,7 +319,7 @@ pub(crate) fn append_runs(runs: &mut Vec<Run>, end: u64, new: &[Run]) {
     }
 }
 
-/// Grows `$MFT` by [`GROW_RECORDS`] records. `rec0` is record 0 with its
+/// Grows `$MFT` by [`GrowParams::add`] records. `rec0` is record 0 with its
 /// extension records' attributes merged in ([`record::flatten`]); `header(n)`
 /// reads `(in use, sequence number)` from record `n`'s header for the
 /// extension slots. On an error nothing stays allocated.
@@ -361,21 +386,30 @@ fn grow_inner(
         ));
     }
     let old_records = records.records();
-    let new_records = old_records.saturating_add(GROW_RECORDS);
+    // 1. More clusters for `$DATA`, from the MFT zone first. A long run or a
+    //    shorter growth: pieces are what fills record 0.
+    let mut add = params.add.max(GROW_RECORDS);
+    let (new_records, need, runs) = loop {
+        let new_records = old_records.saturating_add(add);
+        let need = new_records.saturating_mul(rs).div_ceil(cs);
+        let extra = need.saturating_sub(have);
+        if extra == 0 || add <= GROW_RECORDS {
+            break (new_records, need, clusters.alloc_mft(extra)?);
+        }
+        if let Some(runs) = clusters.alloc_mft_run(extra)? {
+            break (new_records, need, runs);
+        }
+        add = whole_growths(add / 2);
+    };
     let new_real = new_records.saturating_mul(rs);
-    let need = new_real.div_ceil(cs);
-    let extra = need.saturating_sub(have);
-    // 1. More clusters for `$DATA`, from the MFT zone first.
-    if extra > 0 {
-        let runs = clusters.alloc_mft(extra)?;
-        if let Some(Attr {
+    if !runs.is_empty()
+        && let Some(Attr {
             value: Value::NonResident(n),
             ..
         }) = rec0.attrs.get_mut(last_i)
-        {
-            let end = n.start_vcn.saturating_add(clusters_of(&n.runs));
-            append_runs(&mut n.runs, end, &runs);
-        }
+    {
+        let end = n.start_vcn.saturating_add(clusters_of(&n.runs));
+        append_runs(&mut n.runs, end, &runs);
     }
     if let Some(Attr {
         value: Value::NonResident(n),

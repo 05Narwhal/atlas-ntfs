@@ -601,6 +601,7 @@ fn growing_mft_adds_records_clusters_and_a_non_resident_bitmap() {
     let g = mft::grow(
         rec0,
         GrowParams {
+            add: 64,
             record_size: SIZE,
             cluster_size: CLUSTER as u64,
             upcase: &upcase,
@@ -654,6 +655,55 @@ fn growing_mft_adds_records_clusters_and_a_non_resident_bitmap() {
 }
 
 #[test]
+fn a_growth_is_a_sixteenth_of_the_mft_within_its_bounds() {
+    let size = |records, free| mft::growth_size(records, 1024, free);
+    assert_eq!(size(1000, 1 << 40), 64);
+    assert_eq!(size(100_000, 1 << 40), 6208);
+    assert_eq!(size(10_000_000, 1 << 40), 32 * 1024);
+    // A sixteenth of 16 MiB free is 1024 records.
+    assert_eq!(size(100_000, 16 << 20), 1024);
+    assert_eq!(size(100_000, 0), 64);
+}
+
+#[test]
+fn a_growth_takes_fewer_records_when_no_free_run_is_long_enough() {
+    let img = Fixture::default().build();
+    let fs = mount(Arc::new(MemSource::new(img))).unwrap();
+    let (rec0, mut clusters, mut records) = growth_state(&fs);
+    // Free space in runs of 200 clusters at most.
+    let free = clusters.free_clusters().unwrap();
+    clusters.alloc(free).unwrap();
+    let total = clusters.total();
+    for start in (total / 4..total - 200).step_by(400) {
+        clusters
+            .free(&[Run {
+                vcn: 0,
+                len: 200,
+                lcn: Some(start),
+            }])
+            .unwrap();
+    }
+    clusters.commit_frees().unwrap();
+    let upcase = up();
+    let g = mft::grow(
+        rec0,
+        GrowParams {
+            add: 1024,
+            record_size: SIZE,
+            cluster_size: CLUSTER as u64,
+            upcase: &upcase,
+            reuse: Vec::new(),
+        },
+        &mut clusters,
+        &mut records,
+        &mut |_n| Ok((false, 0)),
+    )
+    .unwrap();
+    // 128 records of 1 KiB clusters fit a run of 200; 256 do not.
+    assert_eq!(g.new_records, 28..156);
+}
+
+#[test]
 fn a_run_list_that_outgrows_record_0_splits_and_keeps_the_first_extent_in_it() {
     // 300 records in 300 one-cluster runs: `$DATA` itself must split.
     let mut rec0 = base_rec(0);
@@ -673,6 +723,7 @@ fn a_run_list_that_outgrows_record_0_splits_and_keeps_the_first_extent_in_it() {
     let g = mft::grow(
         rec0,
         GrowParams {
+            add: 64,
             record_size: SIZE,
             cluster_size: CLUSTER as u64,
             upcase: &upcase,
@@ -735,6 +786,7 @@ fn extension_records_in_the_slots_are_read_back_through_the_bootstrap_extent() {
     let g = mft::grow(
         rec0,
         GrowParams {
+            add: 64,
             record_size: SIZE,
             cluster_size: CLUSTER as u64,
             upcase: &upcase,
@@ -783,6 +835,7 @@ fn a_bitmap_with_more_bytes_than_records_keeps_its_extra_bytes_and_frees_the_new
     let g = mft::grow(
         rec0,
         GrowParams {
+            add: 64,
             record_size: SIZE,
             cluster_size: CLUSTER as u64,
             upcase: &upcase,
@@ -823,6 +876,7 @@ fn a_growth_that_fails_leaves_nothing_allocated() {
     let r = mft::grow(
         rec0,
         GrowParams {
+            add: 64,
             record_size: SIZE,
             cluster_size: CLUSTER as u64,
             upcase: &upcase,

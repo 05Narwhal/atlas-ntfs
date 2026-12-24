@@ -248,8 +248,7 @@ impl Vol {
             .filter_map(|r| r.lcn.map(|l| l.saturating_add(r.len)))
             .max()
             .unwrap_or(0);
-        let (zs, zl) = ClusterMap::default_zone(mft_end, geo.cluster_count);
-        clusters.set_zone(zs, zl);
+        clusters.reserve_zone(mft_end);
         let records = RecordMap::new(
             mbitmap_src,
             mft_len.checked_div(u64::from(geo.record_size)).unwrap_or(0),
