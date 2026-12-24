@@ -220,11 +220,49 @@ fn windows_made_efs_streams_parse() {
             continue;
         }
         let info = fs.efs_info(find(&fs, &r.path)).unwrap().expect(&r.path);
-        assert_eq!(info.users.len(), 1, "{}", r.path);
+        // `cipher /adduser` put a second key on shared.bin (on the N2b image it failed).
+        let want = if info.users.len() == 2 { 2 } else { 1 };
+        assert!(want == 1 || r.path == "shared.bin", "{}", r.path);
+        assert_eq!(info.users.len(), want, "{}", r.path);
         assert!(info.recovery.is_empty());
         assert_eq!(efs::hex(&info.users[0].thumbprint), a, "{}", r.path);
-        assert_eq!(info.users[0].wrapped.len(), 256);
+        assert!(info.users.iter().all(|u| u.wrapped.len() == 256));
     }
+}
+
+/// A file with two users, as Windows' `cipher /adduser` wrote it: the second user's `.pfx`
+/// alone opens it to the recorded content, and opens no other file.
+#[cfg(feature = "pfx")]
+#[test]
+#[ignore = "needs a Windows-made EFS image with a two-user file: set Y5_N2B_EFS"]
+fn windows_added_second_user_opens_the_file() {
+    let Some(dir) = folder() else {
+        return;
+    };
+    let keys = std::fs::read_to_string(dir.join("efs.keys.txt")).unwrap();
+    let b = keys
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .to_lowercase();
+    let fs = mounted(&dir);
+    let shared = find(&fs, "shared.bin");
+    let info = fs.efs_info(shared).unwrap().expect("shared.bin");
+    assert_eq!(info.users.len(), 2, "{info:?}");
+    assert_eq!(efs::hex(&info.users[1].thumbprint), b);
+    fs.set_key_provider(Some(pfx(&dir, "efs-b.pfx")));
+    assert!(fs.efs_access(shared).unwrap().unwrap().key_held);
+    let data = read_all(&*fs.open(shared, atlas_fs_core::fs::Stream::Data).unwrap());
+    let row = manifest(&dir)
+        .into_iter()
+        .find(|r| r.path == "shared.bin" && r.stream.is_empty())
+        .unwrap();
+    assert_eq!(sha(&data), row.sha);
+    let other = find(&fs, "big.bin");
+    assert!(fs.open(other, atlas_fs_core::fs::Stream::Data).is_err());
 }
 
 /// The folder listing marks EFS from the index entry's own attribute bits (the unverified
