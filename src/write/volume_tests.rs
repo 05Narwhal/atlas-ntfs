@@ -25,7 +25,11 @@ fn verdict(f: &Fixture) -> Option<String> {
     // fault only that finds is reported as writable.
     let health = fs.health();
     match (&got, health.write) {
-        (None, WriteVerdict::Allowed) => assert!(health.flags.is_empty()),
+        (None, WriteVerdict::Allowed) => assert!(f.nonres_mft_bitmap && health.flags.is_empty()),
+        // The preflight passes a resident `$MFT:$BITMAP`; the writer's opening refuses it.
+        (None, WriteVerdict::Refused(HealthFlag::ReadOnlyFeature)) => {
+            assert!(!f.nonres_mft_bitmap, "{health:?}");
+        }
         (Some(_), WriteVerdict::Refused(flag)) => assert!(health.flags.contains(&flag)),
         (Some(_), WriteVerdict::Unknown) => assert!(f.backup_fill.is_some(), "{got:?}"),
         (Some(_), WriteVerdict::Allowed) => assert!(!f.clear_records.is_empty(), "{got:?}"),

@@ -351,6 +351,8 @@ pub(crate) fn mount_raw(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
     };
     fs.upcase = Arc::new(fs.load_upcase());
     fs.info = fs.volume_info();
+    // The writer reads only a volume whose log is closed; `mount` says otherwise itself.
+    fs.info.journal = Some(JournalState::Clean);
     Ok(fs)
 }
 

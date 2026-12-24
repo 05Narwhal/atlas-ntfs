@@ -163,14 +163,26 @@ fn flag_of(reason: &str) -> HealthFlag {
 /// What a write mount would say about `fs` as it is on disk, from the same checks
 /// ([`STATE_CHECKS`]); a check that cannot be made leaves the verdict unknown. Two things the
 /// write mount can still refuse are left to it: an `$MFT:$BITMAP` that calls a used record
-/// free (finding it reads all of `$MFT`; a mount with a journal repairs it), and layouts the
-/// writer's own opening refuses (a resident `$MFT:$BITMAP`, an unusual change journal or quota
+/// free (finding it reads all of `$MFT`; a mount with a journal repairs it), and unusual
+/// layouts the writer's own opening finds (a system file, the change journal, the quota
 /// database).
 pub(crate) fn health_of(fs: &Ntfs) -> VolumeHealth {
     let mut flags: Vec<HealthFlag> = Vec::new();
     let mut refused = None;
     let mut unknown = false;
-    for check in STATE_CHECKS {
+    // The writer's own opening refuses a resident `$MFT:$BITMAP`, and seeing that is cheap.
+    let resident_bitmap: fn(&Ntfs, bool) -> Result<()> = |fs, _| {
+        let attrs = damaged(fs.ctx().attributes(0), DAMAGED)?;
+        let resident = attrs.iter().any(|a| {
+            a.ty == attr::BITMAP && a.name.is_empty() && matches!(a.body, RawBody::Resident(_))
+        });
+        if resident {
+            Err(refuse(LAYOUT))
+        } else {
+            Ok(())
+        }
+    };
+    for check in STATE_CHECKS.into_iter().chain([resident_bitmap]) {
         match check(fs, false) {
             Ok(()) => {}
             Err(Error::ReadOnly { reason }) => {
