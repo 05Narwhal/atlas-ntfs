@@ -8,15 +8,17 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::engine::{BATCH_OPS, NtfsWrite, mount_writable};
-use super::engine_tests::{assert_clean_since, crash_cuts, opts, put, read, writable};
+use super::engine_tests::{Cut, assert_clean_since, crash_cuts, opts, put, read, writable};
 use super::fixture::Fixture;
+use crate::check::Kind;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     FileAttributes, FileSystem, FileSystemWrite, NewTimes, NodeId, SetTimes, Timestamp,
 };
-use atlas_fs_core::io::block::MemTarget;
+use atlas_fs_core::io::block::{BlockSource, MemTarget};
 
 fn add(w: &dyn FileSystemWrite, dir: NodeId, name: &str, bytes: &[u8]) -> Result<NodeId> {
     w.create_file(
@@ -314,4 +316,122 @@ fn a_bin_folder_takes_attributes_but_stays_where_it_is() {
     ));
     fs.close().expect("closes");
     assert_clean_since(&t, &baseline_of(&plain()));
+}
+
+fn small() -> Fixture {
+    Fixture {
+        nonres_mft_bitmap: true,
+        clusters: 8192,
+        ..Fixture::default()
+    }
+}
+
+/// Fills the volume, removes every other file so the free space is one-cluster
+/// holes, then creates small files in `many`, `past` more than the records that
+/// freed. Gives the number created.
+fn fragment_mft(fs: &NtfsWrite, past: usize) -> usize {
+    let root = fs.root();
+    let fill = fs
+        .create_dir(root, "fill", &NewTimes::default())
+        .expect("creates");
+    // One at a time: a batch reports a full volume only when it commits.
+    let mut filled = Vec::new();
+    for i in 0..8192 {
+        match add(fs, fill, &format!("f{i:05}"), &[1u8; 4096]) {
+            Ok(n) => filled.push(n),
+            Err(Error::NoSpace { .. }) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    fs.batch(&mut |w| {
+        for n in filled.iter().step_by(2) {
+            w.remove(*n)?;
+        }
+        Ok(())
+    })
+    .expect("removes");
+    let many = fs
+        .create_dir(root, "many", &NewTimes::default())
+        .expect("creates");
+    let count = filled.len() / 2 + past;
+    fs.batch(&mut |w| {
+        for i in 0..count {
+            add(w, many, &format!("m{i:05}"), b"x")?;
+        }
+        Ok(())
+    })
+    .expect("creates them all");
+    count
+}
+
+/// Every write of 64 creates that include one growth of an `$MFT` whose list is
+/// already outside record 0. Each cut mounts, and nothing is wrong outside the
+/// index of the big folder the files go in: a cut inside an index split of a
+/// folder that size leaves that index damaged, with or without a growth.
+#[test]
+#[ignore = "minutes in a debug build: cargo test --release --lib a_cut_while_a_fragmented -- --ignored"]
+fn a_cut_while_a_fragmented_mft_grows_leaves_the_mft_whole() {
+    let run = |left: i64| {
+        let mem = Arc::new(MemTarget::new(small().build()));
+        let cut = Arc::new(Cut {
+            inner: mem.clone(),
+            left: AtomicI64::new(i64::MAX / 2),
+            writes: AtomicI64::new(0),
+        });
+        let fs = mount_writable(cut.clone(), opts()).expect("mounts");
+        fragment_mft(&fs, 1000);
+        let many = find(&fs, fs.root(), "many").expect("many");
+        cut.writes.store(0, Ordering::SeqCst);
+        cut.left.store(left, Ordering::SeqCst);
+        let records = || crate::mount_raw(mem.clone()).expect("reads").mft.len();
+        let before = records();
+        let ok = (0..64).all(|i| add(&fs, many, &format!("late{i:02}"), b"x").is_ok());
+        let grew = ok && records() > before;
+        (cut.writes.load(Ordering::SeqCst), grew, mem)
+    };
+    let (total, grew, _) = run(i64::MAX / 2);
+    assert!(grew, "the 64 creates no longer include a growth");
+    for n in 0..total {
+        let (_, _, mem) = run(n);
+        let image = mem.snapshot();
+        for p in crate::check::check(Arc::new(MemTarget::new(image.clone()))).problems {
+            assert!(
+                matches!(p.kind, Kind::Leak | Kind::Orphan) || p.text.starts_with("folder "),
+                "cut {n} of {total}: {}",
+                p.text
+            );
+        }
+        crate::mount(Arc::new(MemTarget::new(image))).expect("mounts after a cut");
+    }
+}
+
+/// `$MFT` grown on free space that is all one-cluster holes: its runs stop
+/// fitting record 0 and its attribute list moves out to clusters of its own,
+/// which have to be written, and freed again when the list moves (Y5 N5f: the
+/// list was placed and never written, and the volume did not mount again).
+#[test]
+fn a_fragmented_mft_keeps_its_non_resident_attribute_list() {
+    let fixture = small();
+    let t = Arc::new(MemTarget::new(fixture.build()));
+    let fs = mount_writable(t.clone(), opts()).expect("mounts");
+    let count = fragment_mft(&fs, 1500);
+    fs.close().expect("closes");
+    drop(fs);
+    let fs = mount_writable(t.clone(), opts()).expect("mounts again");
+    let many = find(&fs, fs.root(), "many").expect("many");
+    assert!(find(&fs, many, &format!("m{:05}", count - 1)).is_some());
+    drop(fs);
+    let volume = crate::mount_raw(t.clone()).expect("reads");
+    let at = usize::try_from(volume.geo.mft_lcn * u64::from(volume.geo.cluster_size)).unwrap();
+    let mut record = t.snapshot()[at..at + 1024].to_vec();
+    let record = super::record::Rec::parse(&mut record, 0).expect("record 0");
+    assert!(
+        record
+            .attrs
+            .iter()
+            .any(|a| a.ty == crate::attr::ATTRIBUTE_LIST
+                && matches!(a.value, super::record::Value::NonResident(_))),
+        "the test no longer reaches a non-resident list"
+    );
+    assert_clean_since(&t, &baseline_of(&fixture));
 }

@@ -109,7 +109,7 @@ impl Vol {
             &mut header,
         )?;
         // From here on a failure leaves a half-grown MFT: poison the writer.
-        let r = self.write_growth(growth);
+        let r = self.write_growth(growth, &l.list_runs);
         if r.is_err() {
             self.failed = true;
             return r;
@@ -122,7 +122,9 @@ impl Vol {
         Ok(())
     }
 
-    fn write_growth(&mut self, g: mft::Growth) -> Result<()> {
+    /// `old_list` is where record 0's attribute list was, freed once the new
+    /// record 0 no longer names it.
+    fn write_growth(&mut self, g: mft::Growth, old_list: &[Run]) -> Result<()> {
         self.ensure_dirty()?;
         for (off, bytes) in self.clusters.take_dirty() {
             stream::write(&*self.target, &self.bitmap_runs, self.cs, off, &bytes)?;
@@ -140,6 +142,10 @@ impl Vol {
         for n in g.new_records.clone() {
             self.write_record_at(n, &zeros)?;
         }
+        // A list too long for record 0 has clusters of its own.
+        if let Some(list) = g.placed.list {
+            stream::write(&*self.target, &list.runs, self.cs, 0, &list.bytes)?;
+        }
         let mut recs = g.placed.records;
         if recs.is_empty() {
             return Err(refuse("MFT growth placed no record"));
@@ -154,6 +160,13 @@ impl Vol {
         // The bitmap pieces the growth did not rewrite.
         for (off, bytes) in self.records.take_dirty() {
             stream::write(&*self.target, &self.mbitmap_runs, self.cs, off, &bytes)?;
+        }
+        if !old_list.is_empty() {
+            self.clusters.free(old_list)?;
+            self.clusters.commit_frees()?;
+            for (off, bytes) in self.clusters.take_dirty() {
+                stream::write(&*self.target, &self.bitmap_runs, self.cs, off, &bytes)?;
+            }
         }
         self.target.flush()
     }

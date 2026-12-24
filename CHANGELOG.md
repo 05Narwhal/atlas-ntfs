@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: growing a fragmented `$MFT` whose attribute list no longer fits record 0 did not write the list, so the volume did not mount again; the old list's clusters are now freed too. Seen creating 500,000 files in one batch; `chkdsk` accepts the fixed volume (340,000 files).
 - Repair inside a write: with `WriteOptions::repair`, the first write of a mount frees clusters and MFT records that nothing holds and marks the ones in use that are marked free (`$Bitmap`, `$MFT:$BITMAP`), after the journal has kept the old bytes. Nothing is repaired on a volume with anything else wrong, and one whose space in use is marked free and cannot be repaired is refused. Clusters BitLocker owns are never freed. Measured against `chkdsk /f` on copies of Windows-made volumes.
 - A listing no longer shows an index entry whose record `$MFT:$BITMAP` calls free, as Windows does not (Y5 N5d).
 - `FileSystem::file_attributes` (read-only, hidden, system, archive, compressed) and `FileSystem::holes` (the sparse ranges of a file; none for a compressed one), so that a copy of the volume's items can carry them (Y5 N5b).
