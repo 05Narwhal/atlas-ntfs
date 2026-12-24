@@ -85,14 +85,14 @@
 )]
 
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
     AllocationMap, DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileAttributes,
     FileSystem, MAX_ALLOCATION_BUCKETS, Metadata, NodeId, NodeKind, Stream, VolumeInfo, XattrInfo,
 };
-use atlas_fs_core::io::block::{BlockSource, MemSource};
+use atlas_fs_core::io::block::BlockSource;
 
 use boot::Geometry;
 use index::{Tree, Walker};
@@ -181,6 +181,8 @@ pub struct Ntfs {
     /// `$Secure`, opened on the first security query, and the descriptors read.
     secure: Mutex<security::Cache>,
     log: LogStatus,
+    /// Which MFT records are in use, read at the first listing; a write drops it.
+    records: OnceLock<Option<Arc<[u8]>>>,
     /// Where encrypted files get their keys from (shared with the write mount's re-mounts).
     keys: Arc<Mutex<Option<Arc<dyn efs::KeyProvider>>>>,
 }
@@ -317,6 +319,7 @@ pub(crate) fn mount_raw(source: Arc<dyn BlockSource>) -> Result<Ntfs> {
         info: VolumeInfo::new(""),
         secure: Mutex::new(security::Cache::default()),
         log: LogStatus::Clean,
+        records: OnceLock::new(),
         keys: Arc::default(),
     };
     fs.upcase = Arc::new(fs.load_upcase());
@@ -600,20 +603,27 @@ impl Ntfs {
         Ok(opened)
     }
 
-    fn records_in_use(&self) -> Option<RecordsInUse> {
-        let mft = self.ctx().attributes(0).ok()?;
-        let bitmap = mft
-            .into_iter()
-            .find(|a| a.ty == attr::BITMAP && a.name.is_empty())?;
-        let bitmap: Arc<dyn BlockSource> = match bitmap.body {
-            node::RawBody::Resident(bytes) => Arc::new(MemSource::new(bytes.to_vec())),
-            node::RawBody::NonResident(data) => data,
-        };
-        Some(RecordsInUse {
-            bitmap,
-            piece: Vec::new(),
-            at: 0,
-        })
+    /// `$MFT:$BITMAP`, read once. `None` when it cannot be read.
+    fn records_in_use(&self) -> Option<Arc<[u8]>> {
+        self.records
+            .get_or_init(|| {
+                // 64 MiB of bits is 536 million records.
+                const LONGEST: u64 = 64 << 20;
+                let mft = self.ctx().attributes(0).ok()?;
+                let bitmap = mft
+                    .into_iter()
+                    .find(|a| a.ty == attr::BITMAP && a.name.is_empty())?;
+                match bitmap.body {
+                    node::RawBody::Resident(bytes) => Some(bytes.into()),
+                    node::RawBody::NonResident(data) if data.len() <= LONGEST => {
+                        let mut bytes = vec![0; usize::try_from(data.len()).ok()?];
+                        data.read_at(0, &mut bytes).ok()?;
+                        Some(bytes.into())
+                    }
+                    node::RawBody::NonResident(_) => None,
+                }
+            })
+            .clone()
     }
 
     fn file_node(&self, node: NodeId) -> Result<Node> {
@@ -691,42 +701,12 @@ fn entry_flags(attrs: u32) -> EntryFlags {
     flags
 }
 
-/// Which MFT records are in use, from `$MFT:$BITMAP`, a piece at a time.
-struct RecordsInUse {
-    bitmap: Arc<dyn BlockSource>,
-    /// The piece held and the byte it starts at.
-    piece: Vec<u8>,
-    at: u64,
-}
-
-impl RecordsInUse {
-    /// False when the bitmap says record `n` is free. True when it says
-    /// nothing: the entry is then shown.
-    fn holds(&mut self, n: u64) -> bool {
-        const PIECE: u64 = 4096;
-        let byte = n / 8;
-        let start = byte & !(PIECE - 1);
-        if self.piece.is_empty() || self.at != start {
-            let len = self.bitmap.len().saturating_sub(start).min(PIECE);
-            self.piece.resize(usize::try_from(len).unwrap_or(0), 0);
-            if self.bitmap.read_at(start, &mut self.piece).is_err() {
-                self.piece.clear();
-            }
-            self.at = start;
-        }
-        usize::try_from(byte.saturating_sub(start))
-            .ok()
-            .and_then(|i| self.piece.get(i))
-            .is_none_or(|b| b >> (n % 8) & 1 != 0)
-    }
-}
-
 struct NtDir {
     walker: Walker,
     done: bool,
     /// Windows does not list an entry whose record is free. `None` when the
-    /// MFT's bitmap cannot be read.
-    records: Option<RecordsInUse>,
+    /// MFT's bitmap cannot be read; a record past its end is listed.
+    records: Option<Arc<[u8]>>,
 }
 
 impl DirStream for NtDir {
@@ -759,7 +739,13 @@ impl DirStream for NtDir {
             if found.namespace == 2 || number < FIRST_USER_RECORD || self.walker.name.is_empty() {
                 continue;
             }
-            if self.records.as_mut().is_some_and(|r| !r.holds(number)) {
+            let free = self.records.as_ref().is_some_and(|bits| {
+                usize::try_from(number / 8)
+                    .ok()
+                    .and_then(|i| bits.get(i))
+                    .is_some_and(|b| b >> (number % 8) & 1 == 0)
+            });
+            if free {
                 continue;
             }
             let has_index = found.attrs & attr::ATTR_DIRECTORY_INDEX != 0;
@@ -1054,6 +1040,7 @@ mod tests {
 
     use super::test_volume as tv;
     use super::*;
+    use atlas_fs_core::io::block::MemSource;
     use atlas_fs_core::io::file::FileSource;
 
     fn mounted(image: Vec<u8>) -> Result<Ntfs> {

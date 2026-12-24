@@ -623,6 +623,8 @@ impl Vol {
 
     /// Brings the reader up to date with what was written.
     fn refresh(&mut self, reader: &mut Ntfs) -> Result<()> {
+        // The write may have taken or freed records.
+        reader.records = std::sync::OnceLock::new();
         if self.mft_grew {
             let keys = Arc::clone(&reader.keys);
             *reader = crate::mount_raw(reader.source.clone())?;

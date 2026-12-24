@@ -90,6 +90,36 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+/// Y5 N5d: the listing drops entries of free records by a map read once, which a write
+/// must drop.
+#[test]
+fn a_file_created_after_a_listing_is_listed() {
+    let (fs, _t) = writable();
+    let root = NodeId(5);
+    let dir = fs
+        .create_dir(root, "d", &NewTimes::default())
+        .expect("create_dir");
+    let count = || {
+        use atlas_fs_core::fs::{DirBatch, DirProgress};
+        let mut stream = fs.read_dir(dir).expect("read_dir");
+        let mut batch = DirBatch::default();
+        let mut n = 0;
+        loop {
+            batch.clear();
+            let progress = stream.next_batch(&mut batch, 64).expect("batch");
+            n += batch.iter().count();
+            if progress == DirProgress::Done {
+                return n;
+            }
+        }
+    };
+    assert_eq!(count(), 0);
+    put(&fs, dir, "a", b"x");
+    assert_eq!(count(), 1);
+    put(&fs, dir, "b", b"y");
+    assert_eq!(count(), 2);
+}
+
 #[test]
 fn create_dir_and_files_read_back() {
     let (fs, t) = writable();
