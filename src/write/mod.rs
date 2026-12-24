@@ -63,6 +63,8 @@ mod placement_tests;
 #[cfg(test)]
 pub(crate) mod repair_tests;
 #[cfg(test)]
+mod split_tests;
+#[cfg(test)]
 mod times_tests;
 #[cfg(test)]
 mod usn_tests;
