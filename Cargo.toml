@@ -1,6 +1,6 @@
 [package]
 name = "atlas-ntfs"
-version = "26.1.1-a"
+version = "26.2.0-a"
 edition = "2024"
 rust-version = "1.88"
 license = "MPL-2.0"
@@ -13,7 +13,7 @@ categories = ["filesystem", "parser-implementations"]
 authors = ["Julian A. Loy"]
 
 [dependencies]
-atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.2.0-a", path = "../atlas-fs-core" }
 
 # EFS (Y5 N2b). The `$EFS` parse and the key-provider trait need nothing. `efs` adds the
 # cipher for the file data (AES in CBC mode); `pfx` adds a key provider that opens a

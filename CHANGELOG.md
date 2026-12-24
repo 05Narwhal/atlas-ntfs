@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 26.2.0-a
 
 - Fixed: a crash while a folder's index split or merged could leave the index damaged and names of files that were already there gone. An update that changes the tree below its root now writes the changed blocks where the old tree does not reach, flushes them, and switches to them with the folder's record. On a full volume, where there is no room for a second copy, a removal still updates in place.
 - Fixed: a folder record with little room left for its index root could be given an impossible root size, and the write failed with "index root room".
