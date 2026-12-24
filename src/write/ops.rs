@@ -1509,7 +1509,13 @@ impl Vol {
         let need = need_bytes.div_ceil(cs);
         let had_attr = rec.find(attr::INDEX_ALLOCATION, &i30).is_some();
         if need > have {
-            let new = self.clusters.alloc(need.saturating_sub(have))?;
+            // With an eighth to spare: a run for every commit that grows the
+            // index would soon fill the record with its run list.
+            let short = need.saturating_sub(have);
+            let new = match self.clusters.alloc(short.saturating_add(have / 8)) {
+                Err(Error::NoSpace { .. }) => self.clusters.alloc(short)?,
+                other => other?,
+            };
             append_runs(&mut runs, have, &new);
         }
         if need > have || need_bytes > cur_real || (ch.blocks_total > 0 && !had_attr) {
@@ -1721,6 +1727,9 @@ impl Vol {
     }
 }
 
+/// Bytes of an `$INDEX_ROOT` value with only an end entry and its sub-node.
+const EMPTY_ROOT: usize = 0x20 + 24;
+
 /// How many bytes a folder's `$INDEX_ROOT` value may take in its record.
 /// Named streams do not count against it: they move to extension records.
 /// A record that overflows without them gives the root the room it has in an
@@ -1730,10 +1739,13 @@ pub(crate) fn root_limit_of(rec: &Rec, rs: usize) -> Result<usize> {
     r.attrs
         .retain(|a| a.ty != attr::INDEX_ROOT && !(a.ty == attr::DATA && !a.name.is_empty()));
     let used = r.used_len(rs)?;
-    if used >= rs {
+    let room = rs.saturating_sub(used).saturating_sub(0x20) & !7;
+    // Too little for even a root that only points at a block (a long run list,
+    // many names): the placement moves attributes to extension records.
+    if room < EMPTY_ROOT {
         return Ok(rs.saturating_sub(0x80) & !7);
     }
-    Ok(rs.saturating_sub(used).saturating_sub(0x20) & !7)
+    Ok(room)
 }
 
 /// Opens the `$I30` index of the folder record `rec` (number `n`) for

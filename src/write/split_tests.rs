@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use super::engine::{NtfsWrite, WriteOptions, mount_writable};
 use super::engine_tests::{Cut, opts};
 use super::fixture::Fixture;
+use super::ops::root_limit_of;
+use super::record::{Attr, Rec, Value};
 use crate::check::Kind;
 use atlas_fs_core::error::Result;
 use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, FileSystemWrite, NewTimes, NodeId};
@@ -472,5 +474,37 @@ fn index_cuts_on_a_windows_base_leave_images_for_chkdsk() {
             std::fs::write(format!("{out}/{label}-{n:05}.vhd"), whole).expect("writes");
         }
         println!("{label}: {total} writes");
+    }
+}
+
+/// A folder record whose other attributes leave less than an empty root needs
+/// (here a named attribute of every size) gives the root an extension record's
+/// room, never an impossible one.
+#[test]
+fn the_root_is_never_given_less_room_than_it_needs() {
+    let t = Arc::new(MemTarget::new(fixture().build()));
+    let fs = mount_writable(t, opts()).expect("mounts");
+    let big = fs
+        .create_dir(fs.root(), "big", &NewTimes::default())
+        .expect("creates");
+    let (rec, size) = {
+        let vol = fs.lock();
+        let mut raw = vol.read_raw(big.0).expect("reads");
+        (Rec::parse(&mut raw, big.0).expect("parses"), vol.rs)
+    };
+    for len in (0..size).step_by(8) {
+        let mut full = rec.clone();
+        full.attrs.push(Attr {
+            ty: crate::attr::BITMAP,
+            name: Vec::new(),
+            flags: 0,
+            id: 99,
+            value: Value::Resident {
+                data: vec![0; len],
+                indexed: 0,
+            },
+        });
+        let room = root_limit_of(&full, size).expect("room");
+        assert!(room >= 0x20 + 24, "{len} bytes leave the root {room}");
     }
 }
