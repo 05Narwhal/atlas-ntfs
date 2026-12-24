@@ -1445,6 +1445,27 @@ impl Vol {
             root_limit_of(&l.rec, self.rs)?
         };
         d.w.fit_root(limit)?;
+        // A block in two runs takes two writes, and a cut between them tears
+        // it (clusters smaller than a block, on a fragmented volume).
+        if cs < bs {
+            let l = self.txn.files.get(&n).ok_or_else(|| not_found(n))?;
+            let runs = merged(&l.rec, attr::INDEX_ALLOCATION, &i30).map(|m| m.runs);
+            let split = |at: u64| {
+                let in_cluster = |byte: u64| byte.checked_div(cs).unwrap_or(0);
+                let (first, last) = (
+                    in_cluster(at),
+                    in_cluster(at.saturating_add(bs.saturating_sub(1))),
+                );
+                runs.iter().flatten().any(|r| {
+                    first < r.vcn.saturating_add(r.len)
+                        && r.vcn <= first
+                        && last >= r.vcn.saturating_add(r.len)
+                })
+            };
+            if d.w.changed_blocks().any(split) {
+                d.w.write_aside();
+            }
+        }
         // A volume too full for a second copy of the changed blocks must still
         // be able to delete: that commit writes them in place. Anything that
         // adds fails with "no space" instead.
@@ -1511,8 +1532,14 @@ impl Vol {
         if need > have {
             // With an eighth to spare: a run for every commit that grows the
             // index would soon fill the record with its run list.
+            // Whole blocks only, so that no block straddles two runs for it.
             let short = need.saturating_sub(have);
-            let new = match self.clusters.alloc(short.saturating_add(have / 8)) {
+            let block = bs.div_ceil(cs).max(1);
+            let spare = (have / 8)
+                .checked_div(block)
+                .unwrap_or(0)
+                .saturating_mul(block);
+            let new = match self.clusters.alloc(short.saturating_add(spare)) {
                 Err(Error::NoSpace { .. }) => self.clusters.alloc(short)?,
                 other => other?,
             };

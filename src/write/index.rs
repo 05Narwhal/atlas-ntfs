@@ -1583,6 +1583,20 @@ impl<S: IndexStore> IndexWriter<S> {
         Ok((moving.len() as u64).saturating_sub(free))
     }
 
+    /// The byte offsets in `$INDEX_ALLOCATION` of the changed blocks.
+    pub fn changed_blocks(&self) -> impl Iterator<Item = u64> + '_ {
+        self.cache
+            .iter()
+            .filter(|(_, n)| n.dirty)
+            .map(|(&vcn, _)| vcn.saturating_mul(self.unit))
+    }
+
+    /// Makes the next `finish` write the changed tree aside even though no
+    /// entry moved: for a block that cannot be overwritten in one write.
+    pub fn write_aside(&mut self) {
+        self.structural = true;
+    }
+
     /// Makes the next `finish` overwrite blocks where they are, as a volume
     /// too full for a second copy needs. A crash in that commit can damage the
     /// index.

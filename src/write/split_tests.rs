@@ -368,6 +368,7 @@ fn remove_names(fs: &NtfsWrite, big: NodeId, names: &[String]) -> bool {
 /// VHD made by Windows>`, `Y5_N_NTFS_CUTS=<folder for the images>`.
 #[test]
 #[ignore = "needs a Windows-made base: set Y5_N_NTFS_BASE and Y5_N_NTFS_CUTS"]
+#[allow(clippy::print_stdout)]
 fn index_cuts_on_a_windows_base_leave_images_for_chkdsk() {
     let (Ok(base), Ok(out)) = (
         std::env::var("Y5_N_NTFS_BASE"),
