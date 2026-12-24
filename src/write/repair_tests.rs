@@ -583,6 +583,25 @@ fn repaired_copies_of_a_windows_base() {
             save("cuts", &format!("cut{n:02}"), &mem.snapshot());
         }
     }
+    // The same create on the healthy copy, with no repair, to compare what a cut leaves.
+    let run = |left: i64| {
+        let mem = Arc::new(MemTarget::new(whole[at..at + len].to_vec()));
+        let cut = Arc::new(Cut {
+            inner: mem.clone(),
+            left: AtomicI64::new(left),
+            writes: AtomicI64::new(0),
+        });
+        let fs = mount_writable(cut.clone(), opts()).expect("mounts");
+        let ok = create(&fs, "new.bin").is_ok();
+        (ok, cut.writes.load(Ordering::SeqCst), mem)
+    };
+    let (ok, total, _) = run(i64::MAX / 2);
+    assert!(ok);
+    println!("{total} writes in the same create without a repair");
+    for n in 0..total {
+        let (_, _, mem) = run(n);
+        save("plain-cuts", &format!("plain{n:02}"), &mem.snapshot());
+    }
 }
 
 /// How long the mount takes with and without the repair's scan:
