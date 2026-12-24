@@ -7,6 +7,7 @@
 //! name that was there before, or leave anything worse than leaks and orphans.
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,9 @@ use super::ops::root_limit_of;
 use super::record::{Attr, Rec, Value};
 use crate::check::Kind;
 use atlas_fs_core::error::Result;
-use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, FileSystemWrite, NewTimes, NodeId};
+use atlas_fs_core::fs::{
+    DirBatch, DirProgress, FileSystem, FileSystemWrite, NewTimes, NodeId, Stream,
+};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, MemTarget, WritableSlice};
 use atlas_fs_core::io::file::FileTarget;
 
@@ -363,6 +366,13 @@ type Op = fn(&NtfsWrite, NodeId) -> bool;
 /// long it is.
 fn windows_base(path: &str) -> (Vec<u8>, usize, usize) {
     let file = std::fs::read(path).expect("the VHD reads");
+    let (at, len) = partition_in(&file);
+    (file, at, len)
+}
+
+/// Where the NTFS partition begins and how long it is, from the first 16 MiB
+/// of a VHD.
+fn partition_in(file: &[u8]) -> (usize, usize) {
     let at = (0..file.len().min(16 << 20) / 512)
         .map(|i| i * 512)
         .find(|&o| file.get(o + 3..o + 11) == Some(b"NTFS    "))
@@ -374,7 +384,23 @@ fn windows_base(path: &str) -> (Vec<u8>, usize, usize) {
             .fold(0u64, |v, &b| (v << 8) | u64::from(b))
     };
     let len = usize::try_from((word(0x28, 8) + 1) * word(0x0B, 2)).expect("fits");
-    (file, at, len)
+    (at, len)
+}
+
+/// Lists folder `dir` and hands every entry's name and node to `each`.
+fn entries(fs: &dyn FileSystem, dir: NodeId, each: &mut dyn FnMut(&str, NodeId)) {
+    let mut stream = fs.read_dir(dir).expect("opens");
+    let mut batch = DirBatch::default();
+    loop {
+        batch.clear();
+        let progress = stream.next_batch(&mut batch, 1024).expect("lists");
+        for e in batch.iter() {
+            each(e.name, e.node);
+        }
+        if progress == DirProgress::Done {
+            return;
+        }
+    }
 }
 
 fn remove_names(fs: &NtfsWrite, big: NodeId, names: &[String]) -> bool {
@@ -586,8 +612,9 @@ fn mft_growth_cuts_on_a_windows_base_leave_images_for_chkdsk() {
 }
 
 /// The acceptance of Y5 N6b: 500,000 files on a 2 GiB volume Windows made,
-/// which ran into "MFT full". The base is copied to `Y5_N_NTFS_BIG` and filled
-/// there, for `chkdsk`.
+/// which ran into "MFT full". The base is copied to `Y5_N_NTFS_BIG` (in a
+/// folder of its own, for `chkdsk`), filled there, and every file is read
+/// back after a remount.
 #[test]
 #[ignore = "needs a Windows-made 2 GiB base: set Y5_N_NTFS_BASE and Y5_N_NTFS_BIG"]
 #[allow(clippy::print_stdout)]
@@ -598,10 +625,21 @@ fn half_a_million_files_fit_a_2_gib_windows_volume() {
     ) else {
         return;
     };
-    let (_, at, len) = windows_base(&base);
+    let mut head = Vec::new();
+    std::fs::File::open(&base)
+        .expect("the VHD opens")
+        .take(16 << 20)
+        .read_to_end(&mut head)
+        .expect("the VHD reads");
+    let (at, len) = partition_in(&head);
+    let out = std::path::PathBuf::from(out);
+    std::fs::create_dir_all(out.parent().expect("a folder")).expect("the folder");
     std::fs::copy(&base, &out).expect("copies");
-    let target = Arc::new(FileTarget::open(std::path::Path::new(&out)).expect("opens"));
+    let target = Arc::new(FileTarget::open(&out).expect("opens"));
     let part = Arc::new(WritableSlice::new(target, at as u64, len as u64).expect("in the file"));
+    // What the check says of the volume as Windows made it: ours may add nothing.
+    let untouched = crate::check::check(part.clone());
+    println!("untouched base: {:?}", untouched.problems);
     let fs = mount_writable(part.clone(), opts()).expect("mounts");
     let big = fs
         .create_dir(fs.root(), "big", &NewTimes::default())
@@ -635,12 +673,44 @@ fn half_a_million_files_fit_a_2_gib_windows_volume() {
     println!("$MFT: {records} records in {runs} runs; {free} clusters free");
     fs.close().expect("closes");
     drop(fs);
-    let report = crate::check::check(part);
-    assert!(
-        report.is_clean(),
+    assert!(runs < 100, "$MFT in {runs} runs");
+    let report = crate::check::check(part.clone());
+    assert_eq!(
+        report.problems.len(),
+        untouched.problems.len(),
         "{:?}",
         &report.problems[..report.problems.len().min(10)]
     );
+    assert!(report.is_crash_safe(), "{:?}", report.problems);
+
+    let fs = crate::mount(part).expect("mounts again");
+    let big = fs
+        .lookup(fs.root(), "big")
+        .expect("reads")
+        .expect("the folder");
+    let mut dirs = Vec::new();
+    entries(&fs, big, &mut |_, node| dirs.push(node));
+    assert_eq!(dirs.len(), 50);
+    let mut read = 0usize;
+    let mut got = [0u8; 4096];
+    for dir in dirs {
+        let mut files = Vec::new();
+        entries(&fs, dir, &mut |name, node| {
+            files.push((name.to_string(), node));
+        });
+        assert_eq!(files.len(), 10_000);
+        for (name, node) in files {
+            let i: usize = name[1..].parse().expect("a number");
+            let body: &[u8] = if i % 20 == 0 { &data } else { b"x" };
+            let content = fs.open(node, Stream::Data).expect("opens");
+            assert_eq!(content.len(), body.len() as u64, "{name}");
+            content.read_at(0, &mut got[..body.len()]).expect("reads");
+            assert_eq!(&got[..body.len()], body, "{name}");
+            read += 1;
+        }
+    }
+    assert_eq!(read, 500_000);
+    println!("500000 files read back after {:?}", start.elapsed());
 }
 
 /// A folder record whose other attributes leave less than an empty root needs
