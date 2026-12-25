@@ -3,7 +3,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Replaying a `$LogFile` Windows did not close, **in memory** (Y5 N1). Nothing is written to
+//! Replaying a `$LogFile` Windows did not close, **in memory**. Nothing is written to
 //! the volume: the changed sectors live in an [`Overlay`] that reads go through.
 //!
 //! Redo applies every record from the client's oldest one, skipping a `FILE` record or `INDX`

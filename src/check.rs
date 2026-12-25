@@ -3,13 +3,13 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Our checker (design §10.1): reads a volume and reports what is wrong with
+//! Our checker: reads a volume and reports what is wrong with
 //! its records, folder indexes, space maps and mirrors. It reads only.
 //!
 //! Problems come in three kinds. [`Kind::Corrupt`] is damage a crash must
 //! never leave (two files on one cluster, a broken index, a bitmap that says
 //! free for something in use). [`Kind::Leak`] and [`Kind::Orphan`] are what
-//! a crash may leave and Windows' chkdsk repairs (design §4.3).
+//! a crash may leave and Windows' chkdsk repairs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -291,7 +291,7 @@ fn reparse_head(rec: &Rec, source: &Arc<dyn BlockSource>, cs: u64) -> Option<Vec
     }
 }
 
-/// `$Secure` (design §10.1): both `$SDS` copies, `$SII` and `$SDH` against
+/// `$Secure`: both `$SDS` copies, `$SII` and `$SDH` against
 /// each other, and every security id in use. A volume whose `$Secure` has no
 /// `$SII` (the writer takes no descriptor there) is not checked.
 fn check_secure(
@@ -747,8 +747,7 @@ fn check_twice(r: &mut CheckReport, n: u64, rec: &Rec, up: &crate::upcase::Upcas
     }
 }
 
-/// The compressed and sparse invariants of one record's attributes (design
-/// §6.4, §6.5): the sizes the runs imply, whole units, the shape of every
+/// The compressed and sparse invariants of one record's attributes: the sizes the runs imply, whole units, the shape of every
 /// compressed unit, and the flags the record and its names repeat.
 /// One extent of a non-resident attribute: the attribute and its body.
 type Extent<'a> = (&'a record::Attr, &'a record::NonRes);

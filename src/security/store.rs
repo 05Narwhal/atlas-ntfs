@@ -7,9 +7,8 @@
 //!
 //! Nothing here writes. [`plan_store`] says which bytes go where (an entry of
 //! `$SDS` and its mirror, one entry of `$SII`, one of `$SDH`), or that the
-//! descriptor is already stored. The writer of the volume (S2 resumed after N3, over the
-//! index writer of lane N) carries the plan out in the commit order of the
-//! design's §4.3 step 3.
+//! descriptor is already stored. The writer of the volume carries the plan out inside
+//! its commit.
 //!
 //! The layout rules, from Microsoft's documentation of `$Secure` and checked
 //! on a Windows-made volume (see the tests):
@@ -20,7 +19,7 @@
 //!   descriptor; entries start on 16-byte boundaries and never cross the end
 //!   of a block. The `offset` field is the entry's own offset in the first
 //!   copy, `length` counts the header.
-//! - The hash is [`hash`](super::hash); the id is the largest id plus one,
+//! - The hash is [`hash`]; the id is the largest id plus one,
 //!   starting at 0x100.
 
 use std::cmp::Ordering;
@@ -197,7 +196,7 @@ impl Secure {
     /// the end of the last entry. An entry whose `offset` field is not its
     /// own position, whose length is out of range or that crosses its block
     /// ends the data of its block; an invalid first entry of a block ends
-    /// the scan. Bounded by [`MAX_ENTRIES`] and by the length of `$SDS`.
+    /// the scan. The number of entries and the length of `$SDS` bound it.
     pub fn scan_sds(&self) -> Result<SdsScan> {
         let loc = Location::Object(SECURE_RECORD);
         let total = self.sds.len();

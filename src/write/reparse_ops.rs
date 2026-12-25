@@ -3,9 +3,9 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Symbolic links and junctions (design §6.3), and the upkeep of
+//! Symbolic links and junctions, and the upkeep of
 //! `$Extend`'s two view indexes: `$Reparse:$R` (every reparse point) and
-//! `$ObjId:$O` (every object id, design §6.8).
+//! `$ObjId:$O` (every object id).
 //!
 //! Neither key changes on a rename (both hold the file reference), so only
 //! `create_link` adds and only `remove` takes out. The view indexes are
@@ -129,7 +129,7 @@ impl Vol {
     }
 
     /// A symbolic link or junction `name` in `parent` holding `target` as
-    /// given (design §6.3). A file link has an empty `$DATA`, a folder link
+    /// given. A file link has an empty `$DATA`, a folder link
     /// and a junction an empty `$I30`.
     pub(crate) fn do_create_link(
         &mut self,

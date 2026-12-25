@@ -3,7 +3,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Writing `$Secure` on a mounted volume (design §7.2, §7.3): storing a
+//! Writing `$Secure` on a mounted volume: storing a
 //! descriptor once, the descriptor a new item inherits, and `set_security`.
 //!
 //! The order that keeps a crash harmless: the `$SDS` bytes (both copies) go
@@ -422,7 +422,7 @@ impl Vol {
         })
     }
 
-    /// The security id of a new child of `parent` (design §7.3): what Windows
+    /// The security id of a new child of `parent`: what Windows
     /// would compute from the parent's descriptor, stored once. `None` for a
     /// child made in the 48-byte form (a parent with neither id nor
     /// descriptor, as on `mkntfs` volumes).

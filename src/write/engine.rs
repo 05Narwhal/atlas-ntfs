@@ -4,13 +4,13 @@
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The writable mount (`mount_writable`) and the transaction every operation
-//! runs in (design §4): the log reset and the dirty bit on the first write,
-//! the commit order of §4.3, the failed flag, `close`.
+//! runs in: the log reset and the dirty bit on the first write,
+//! the commit order, the failed flag, `close`.
 //!
 //! One operation = one transaction. The operation loads the records and
 //! indexes it changes into `Txn` (memory only), takes its clusters and
 //! records from the allocators (savepoints), streams file data straight into
-//! its clusters, and ends in [`Vol::commit`], which writes in this order:
+//! its clusters, and ends in its commit, which writes in this order:
 //! file data (already written) → flush → `$Bitmap` and `$MFT:$BITMAP` with
 //! the allocations → flush → index blocks and records by priority → flush →
 //! frees → flush → `$MFTMirr`. Frees stay withheld in the allocators until
@@ -57,7 +57,7 @@ pub struct WriteOptions {
     /// The byte ranges BitLocker owns when the target is the decrypted view
     /// of a BitLocker volume (`BitLocker::reserved_ranges`): the all-`0x57`
     /// backup boot sector is accepted and the ranges must be in use in
-    /// `$Bitmap` (design §9). `None` for a plain volume.
+    /// `$Bitmap`. `None` for a plain volume.
     pub under_bitlocker: Option<Vec<std::ops::Range<u64>>>,
     /// Where a repair inside a write keeps what it changes. `None`: nothing is repaired.
     /// With one, the mount reads every MFT record, and the first write mends the two space
@@ -106,7 +106,7 @@ pub(crate) struct DirIndex {
     pub adds: bool,
     pub removes: bool,
     /// The index `$BITMAP` as it was on disk (the union with the new one is
-    /// written before the blocks, design §4.3).
+    /// written before the blocks).
     pub old_bitmap: Vec<u8>,
     /// The index's attribute name (`$I30` for folders, `$Q` for quotas).
     pub name: String,
@@ -125,7 +125,7 @@ pub(crate) struct Txn {
     pub free_runs: Vec<Run>,
     /// Records to free once the metadata is on disk.
     pub free_records: Vec<u64>,
-    /// Journal events of this transaction (design §6.7).
+    /// Journal events of this transaction.
     pub usn: Vec<super::usn::Event>,
     /// `$Secure`'s `$SII` and `$SDH` when a descriptor is added: record 9
     /// holds two indexes, so they are not in `dirs`.
@@ -167,7 +167,7 @@ pub(crate) struct Vol {
     /// The volume's dirty bit is set on disk.
     pub dirty: bool,
     pub failed: bool,
-    /// The volume makes DOS names (sampled at mount, design §6.6).
+    /// The volume makes DOS names (sampled at mount).
     pub dos_names: bool,
     /// A metadata write of the running commit has reached the disk.
     pub touched: bool,
@@ -396,7 +396,7 @@ impl Vol {
     /// The first write of any operation: the dirty bit. `$LogFile` is not
     /// touched: the mount refused a log that is not clean, we add no log
     /// records, and Windows rejects a log emptied by anyone else on a
-    /// read-only mount (design §4.1, measured in N7).
+    /// read-only mount.
     pub fn ensure_dirty(&mut self) -> Result<()> {
         if !self.dirty {
             self.set_dirty_flag(true)?;
@@ -578,7 +578,7 @@ impl Vol {
         self.place_files()
     }
 
-    /// The writes of one commit, in the order of design §4.3.
+    /// The writes of one commit, in order.
     fn commit(&mut self) -> Result<()> {
         // From the first write of any kind a failure poisons the writer.
         self.touched = true;

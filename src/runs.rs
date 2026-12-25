@@ -274,7 +274,10 @@ impl BlockSource for FileData {
 }
 
 /// A resident stream held in memory.
-pub struct Resident(pub Vec<u8>);
+pub struct Resident(
+    /// The attribute's value.
+    pub Vec<u8>,
+);
 
 impl BlockSource for Resident {
     fn len(&self) -> u64 {

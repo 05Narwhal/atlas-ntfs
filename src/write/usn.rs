@@ -3,11 +3,10 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The change journal, `$Extend\$UsnJrnl` (design §6.7), and the quota flag
-//! (§6.9).
+//! The change journal, `$Extend\$UsnJrnl`, and the quota flag
+//!.
 //!
-//! **What Windows writes** (measured on `usn-on.vhd` and `quota-on.vhd`,
-//! design "Changes during build", N6):
+//! **What Windows writes** (measured on `usn-on.vhd` and `quota-on.vhd`):
 //!
 //! - `$Max` is 32 bytes: maximum size, allocation delta, journal id, lowest
 //!   valid USN, each 8 bytes. `$J` is sparse; its data size ends at the last
@@ -280,7 +279,7 @@ impl Vol {
     }
 
     /// Turns the noted events into records appended to `$J`, in this
-    /// transaction (design §6.7). Runs in `prepare`, before the files are
+    /// transaction. Runs in `prepare`, before the files are
     /// placed, so that their `$STANDARD_INFORMATION` carries the USN.
     pub(crate) fn stage_usn(&mut self) -> Result<()> {
         let Some(jn) = self.usn else {

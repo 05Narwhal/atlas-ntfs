@@ -3,11 +3,10 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Streams, hard links, reparse points and object ids (design §6.1 to §6.3,
-//! §6.8, unit N4): the pieces that need no volume, only a record.
+//! Streams, hard links, reparse points and object ids: the pieces that need no volume, only a record.
 //!
-//! Layouts here were measured on Windows 11 images (`make-links-base.ps1`;
-//! design "Changes during build", N4 lines): a symbolic link's reparse value
+//! Layouts here were measured on Windows 11 images (`make-links-base.ps1`):
+//! a symbolic link's reparse value
 //! holds the print name first and the substitute name after it; a junction's
 //! holds the substitute name first, each name followed by a NUL; a rooted
 //! path (`\dir\x`) is stored as a relative link; a `$R` entry has no data and
@@ -27,7 +26,7 @@ use super::record::{Attr, Rec, Value};
 use atlas_fs_core::error::{Error, Result};
 use std::borrow::Cow;
 
-/// The most names (hard links) a file may have (design §6.2).
+/// The most names (hard links) a file may have.
 pub const MAX_LINKS: usize = 1024;
 
 /// The attribute type of an object id.
@@ -41,7 +40,7 @@ fn invalid(reason: &'static str) -> Error {
 
 // ---------------------------------------------------------------- streams
 
-/// Checks a stream name (`write_xattr`, design §6.1) and returns its units:
+/// Checks a stream name (`write_xattr`) and returns its units:
 /// 1 to 255 units, none of NUL, `\ / : * ? " < > |` or control characters.
 pub fn validate_stream_name(name: &str) -> Result<Vec<u16>> {
     if name.is_empty() {
@@ -151,7 +150,7 @@ pub fn add_link(rec: &mut Rec, name: &NameValue) -> Result<()> {
 pub struct Removed {
     /// The `$FILE_NAME` values removed (the name and its DOS partner).
     pub names: Vec<NameValue>,
-    /// Names left; 0 means the file itself goes (design §6.2).
+    /// Names left; 0 means the file itself goes.
     pub remaining: usize,
 }
 

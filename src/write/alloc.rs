@@ -4,11 +4,7 @@
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Free space: a bit array over `$Bitmap` (clusters) or `$MFT:$BITMAP`
-//! (records), and the cluster allocator on top of it (design §5.1).
-//!
-//! Local to `atlas-ntfs` until `atlas-fs-core`'s shared `alloc::Bitmap` (unit
-//! F1) is on `dev`; the interface here (pieces, dirty pieces, word scans) is
-//! the one that replaces it.
+//! (records), and the cluster allocator on top of it.
 //!
 //! * [`Bits`] loads the array lazily in 64 KiB pieces, remembers which pieces
 //!   changed and scans a 64-bit word at a time. Bits at or past the valid bit
@@ -20,7 +16,7 @@
 //!   growth until the rest of the volume is full. Protected ranges (the boot
 //!   sector, the backup boot sector, every system file's clusters) are never
 //!   handed out, whatever the bitmap says.
-//! * Allocations and frees are kept apart (design §4.3): an allocation sets
+//! * Allocations and frees are kept apart: an allocation sets
 //!   its bits now, a free is withheld until [`ClusterMap::commit_frees`]; a
 //!   cluster freed in this operation is not handed out again before that. A
 //!   [`Mark`] rolls back what an operation that failed or was cancelled took.
@@ -39,7 +35,7 @@ const STRUCTURE: &str = "NTFS allocation bitmap";
 /// Bytes per piece of the bit array.
 pub const PIECE: usize = 64 * 1024;
 const PIECE_BITS: u64 = (PIECE as u64) * 8;
-/// Most runs one allocation returns (design §5.1).
+/// Most runs one allocation returns.
 pub const MAX_RUNS: usize = 4096;
 
 struct Piece {
@@ -438,7 +434,7 @@ impl ClusterMap {
         Ok(f)
     }
 
-    /// The pieces to write after the allocations (design §4.3 step 2).
+    /// The pieces to write after the allocations.
     pub fn take_dirty(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.bits.take_dirty()
     }
@@ -668,7 +664,7 @@ impl ClusterMap {
         Ok(())
     }
 
-    /// Clears the withheld frees (design §4.3 step 4) and returns how many
+    /// Clears the withheld frees and returns how many
     /// clusters they were. The caller writes [`Self::take_dirty`] after.
     pub fn commit_frees(&mut self) -> Result<u64> {
         let ranges = std::mem::take(&mut self.withheld);

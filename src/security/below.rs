@@ -3,8 +3,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Passing a folder's permissions on to what is already below it (design
-//! §7.4). NTFS itself changes one item at a time: the walk Windows runs in
+//! Passing a folder's permissions on to what is already below it. NTFS itself changes one item at a time: the walk Windows runs in
 //! `SetNamedSecurityInfo` ("automatic propagation") and in "Replace all
 //! child object permission entries" is this one.
 

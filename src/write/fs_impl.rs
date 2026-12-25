@@ -183,7 +183,7 @@ impl FileSystemWrite for NtfsWrite {
     }
 
     /// Many new items and renames with one commit per
-    /// [`BATCH_OPS`](super::engine::BATCH_OPS): `create_dir`, `create_file`,
+    /// 1,024 operations: `create_dir`, `create_file`,
     /// `create_file_with`, `rename`, `set_times` and `set_security` of one
     /// item are staged; any other call commits what
     /// is staged first. What is staged is not seen by reads until it is

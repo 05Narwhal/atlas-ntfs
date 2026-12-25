@@ -9,12 +9,12 @@
 //! the certificates that can open the file (the data decryption field) and, for each one, the
 //! file key wrapped with that certificate's RSA public key. The file's data is encrypted in
 //! 512-byte sectors with that file key. Everything here was measured on volumes Windows
-//! made (Y5 N2b, `efs_measure.rs`), not copied from another implementation:
+//! made, not copied from another implementation:
 //!
 //! * [`parse`] reads the `$EFS` value. Every offset and length is checked.
 //! * A [`KeyProvider`] opens one wrapped key with a private key it keeps to itself (a `.pfx`
 //!   file, the Windows certificate store). The crate never sees a private key.
-//! * With the unwrapped key, [`FileKey`] decrypts the data ([`EfsStream`], feature `efs`).
+//! * With the unwrapped key, [`FileKey`] decrypts the data (`EfsStream`, feature `efs`).
 //!
 //! Only AES-256 files are read (what Windows has written since Windows XP SP1). Files made
 //! by older systems with DESX or 3DES say so and stay unreadable.
@@ -39,8 +39,8 @@ pub const NO_PROVIDER: &str = "encrypted with EFS: no certificate has been chose
 /// follows in brackets).
 pub const NO_KEY: &str = "encrypted with EFS: none of the chosen certificates opens this file";
 
-/// True when `error` is a refusal to read an EFS file for want of a key: the app then asks
-/// for a certificate instead of reporting a failure.
+/// True when `error` is a refusal to read an EFS file for want of a key: a caller can then
+/// ask for a certificate instead of reporting a failure.
 pub fn is_key_error(error: &Error) -> bool {
     matches!(error, Error::Unsupported(s) if s.starts_with(KEY_ERROR_PREFIX))
 }
@@ -298,7 +298,7 @@ pub trait KeyProvider: Send + Sync {
     fn unwrap_key(&self, thumbprint: &[u8], wrapped: &[u8]) -> Result<Option<Vec<u8>>>;
 
     /// True when the provider has a key for the certificate. The default asks nothing of
-    /// the key: providers that can say it cheaply override it so that the app can show
+    /// the key: providers that can say it cheaply override it so that a caller can show
     /// "you have a key for this file" without decrypting anything.
     fn has_key(&self, _thumbprint: &[u8]) -> bool {
         true

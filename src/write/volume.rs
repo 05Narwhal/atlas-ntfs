@@ -3,16 +3,16 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The checks that come before any write: is this volume one Disk Atlas will
+//! The checks that come before any write: is this volume one the writer will
 //! write?
 //!
 //! [`preflight`] reads the volume and refuses, with a [`Error::ReadOnly`]
-//! whose reason the app shows as it is, when Windows left the volume in a
+//! whose reason is written for a person to read, when Windows left the volume in a
 //! state only Windows should repair or resume (dirty flag, unclean log,
 //! hibernation or Fast Startup), when its own structures disagree (the MFT
 //! and its mirror, the boot sector and its backup, the bitmaps), or when its
 //! layout is one the writer does not handle. It reads only. The writable
-//! mount (N3) calls it before the first write.
+//! mount calls it before the first write.
 
 use std::borrow::Cow;
 use std::sync::Arc;

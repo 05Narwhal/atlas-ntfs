@@ -3,7 +3,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Streaming file data into clusters (design §5.6, §6.4, §6.5): plain,
+//! Streaming file data into clusters: plain,
 //! sparse and LZNT1-compressed.
 //!
 //! Compressed and sparse data are cut into **units of 16 clusters**. The run
@@ -362,7 +362,7 @@ fn pack_all(units: &mut [Unit], cs: u64) {
 }
 
 impl Vol {
-    /// Reads `len` bytes from `data` and stores them (design §5.6): in the
+    /// Reads `len` bytes from `data` and stores them: in the
     /// record when they fit `resident_room`, else in clusters as `opts` says.
     pub(crate) fn store_data(
         &mut self,
@@ -490,7 +490,7 @@ impl Vol {
         Ok(Stored::units(b, units, unit, shift, cs, len, FLAG_SPARSE))
     }
 
-    /// A compressed file (design §6.4): units are read in batches, compressed
+    /// A compressed file: units are read in batches, compressed
     /// on several threads, then allocated and written in order.
     fn store_compressed(
         &mut self,

@@ -3,34 +3,23 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! NTFS, read-only.
+//! An NTFS reader and writer.
 //!
-//! [`mount`] parses the boot sector ([`boot`]), finds the `$MFT` record
-//! ([`record`]) and builds the stream of the MFT's own data ([`runs`]); every
-//! other record is then read from that stream. A file is a [`node::Node`]:
-//! the attributes of its record and of the extension records its attribute
-//! list names ([`attr`]). Folders are `$I30` indexes ([`index`]): a root node
-//! in the record and `INDX` blocks in `$INDEX_ALLOCATION`.
+//! [`mount`] opens a volume and returns an [`Ntfs`], which answers the
+//! [`FileSystem`](atlas_fs_core::fs::FileSystem) calls: folders, content,
+//! alternate data streams, links and security descriptors. A volume Windows
+//! did not shut down cleanly is read through a replay of its log in memory.
 //!
-//! Node ids are MFT record numbers; the root is record 5. A listing hides
-//! the first 16 records (the metadata files) and the DOS (8.3) names of
-//! files that also have a long name. Sizes and dates in a listing come from
-//! the folder's index entry, like Windows' own listings, and can lag the
-//! file; `metadata` reads the file's record.
+//! [`write::mount_writable`] opens a volume for writing, after checks that
+//! refuse a volume only Windows should touch. The guide below covers each
+//! topic.
 //!
-//! Compressed files (LZNT1) read through `compressed::Compressed`.
+//! The structures are public too: the boot sector ([`boot`]), MFT records
+//! ([`record`]), attributes ([`attr`]), run lists ([`runs`]), loaded files
+//! ([`node`]) and `$I30` indexes ([`index`]).
 //!
-//! Alternate data streams are the node's extended attributes (`xattrs`,
-//! `read_xattr`), named as on Windows (`Zone.Identifier`). A symbolic link
-//! or junction is a `Symlink` with its stored target and is never followed;
-//! other reparse points leave the file as it is. Hard links are several
-//! index entries naming one record, so they are one node.
-//!
-//! EFS-encrypted files are read through a key provider ([`efs`], features `efs` and
-//! `pfx`); without one `open` fails with `Unsupported`.
-//!
-//! Not handled here://! the content of files Windows keeps outside the volume (cloud
-//! placeholders, WOF), and writing.
+//! Damaged input is an error, never a panic: every length, offset and count
+//! read from the disk is checked before use.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -53,7 +42,7 @@
 //! # Ok(())
 //! # }
 //! ```
-
+#![doc = include_str!("../docs/guide.md")]
 #![forbid(unsafe_code)]
 // On-disk bytes are hostile. These lints make the usual ways of trusting
 // them (unchecked indexing, arithmetic and casts, panicking shortcuts) fail

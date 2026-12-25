@@ -3,12 +3,12 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The operations of the writable mount (design §4, §5, §6.2): loading a file
+//! The operations of the writable mount: loading a file
 //! or a folder into the transaction, `create_dir`, `create_file`, `remove`,
 //! `rename`, `overwrite`, and the two steps that turn what an operation
 //! staged into writes: `finish_indexes` and `place_files`.
 //!
-//! Everything here works on memory (`Txn`); [`Vol::transact`] commits it.
+//! Everything here works on memory (`Txn`); the writer's transaction commits it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -72,7 +72,7 @@ pub(crate) fn secure_root_limit(rs: usize) -> usize {
     if rs >= 4096 { 1024 } else { 0xB0 }
 }
 
-/// What an operation does to an item, for the restrictions of design §3.
+/// What an operation does to an item, for the restrictions on an item.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum What {
     Create,
@@ -98,8 +98,7 @@ fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
     }
 }
 
-/// Why this item may not be changed that way, or `None` (design §3, per
-/// item).
+/// Why this item may not be changed that way, or `None`.
 pub(crate) fn restriction(rec: &Rec, what: What, up: &Upcase) -> Option<&'static str> {
     let dir = rec.flags & IS_DIR != 0;
     if rec.number < FIRST_USER
@@ -320,7 +319,7 @@ fn not_found(n: u64) -> Error {
     Error::NotFound { node: n }
 }
 
-/// What a new file carries besides its name (`NewFile`, design §6.4, §6.5).
+/// What a new file carries besides its name (`NewFile`).
 pub(crate) struct Carry<'a> {
     /// The file's length in bytes.
     pub len: u64,
@@ -1257,7 +1256,7 @@ impl Vol {
         Ok(())
     }
 
-    /// `set_attributes` (design §6.4): read-only, hidden, system, archive and
+    /// `set_attributes`: read-only, hidden, system, archive and
     /// compressed. Everything else the item has is kept. Compressing or
     /// uncompressing a file rewrites its data from `old` in this transaction;
     /// a folder only changes the flag that new items inherit.
@@ -1398,7 +1397,7 @@ impl Vol {
     // ---- turning the staged changes into writes ----
 
     /// Encodes every changed folder index into its record and the writes of
-    /// its blocks and bitmap (design §5.4).
+    /// its blocks and bitmap.
     pub(crate) fn finish_indexes(&mut self) -> Result<()> {
         let before = self.txn.steps.len();
         let dirs: Vec<u64> = self.txn.dirs.keys().copied().collect();

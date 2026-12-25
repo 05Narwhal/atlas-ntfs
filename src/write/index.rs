@@ -3,7 +3,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The index B+ tree writer (design §5.4): one writer for `$I30`, `$SII`,
+//! The index B+ tree writer: one writer for `$I30`, `$SII`,
 //! `$SDH`, `$R` and `$O`, generic over the collation.
 //!
 //! The tree is built in memory and nothing here writes a byte. An
@@ -63,7 +63,7 @@ const END_LEN_SUB: usize = ENTRY_HEADER + 8;
 /// Where the update sequence array of an `INDX` block starts.
 const USA_AT: usize = 0x28;
 
-/// How the keys of an index are ordered (design §5.4).
+/// How the keys of an index are ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Collation {
     /// `COLLATION_FILE_NAME` (1): `$I30`.
@@ -104,7 +104,7 @@ impl Collation {
 }
 
 /// Orders keys. The file name order folds by the volume's `$UpCase` and then
-/// compares the binary units (design §5.4), so two names that fold equal
+/// compares the binary units, so two names that fold equal
 /// (ntfs-3g can store `a` and `A` side by side in a POSIX folder) have a
 /// fixed order and lie next to each other. Exact operations (`get`,
 /// `remove`, `replace`) match the exact name; [`IndexWriter::find_folded`]
@@ -275,7 +275,7 @@ pub enum Insert {
     /// An entry with exactly this key is there already; nothing changed.
     Exists,
     /// A different name that folds to the same name is there; nothing
-    /// changed (the caller refuses the name, design §6.6).
+    /// changed (the caller refuses the name).
     FoldCollision,
 }
 
@@ -589,8 +589,7 @@ impl<S: IndexStore> IndexWriter<S> {
     }
 
     /// Where the entries of a block start. Windows starts them at 0x58 in a
-    /// 4 KiB block (measured on its own volumes, design "Changes during
-    /// build"); smaller blocks start right after the update sequence array.
+    /// 4 KiB block (measured on its own volumes); smaller blocks start right after the update sequence array.
     fn entries_abs(&self) -> usize {
         let count = (self.block_size / 512).saturating_add(1);
         let after_usa = align8(USA_AT.saturating_add(count.saturating_mul(2)));
@@ -1350,7 +1349,7 @@ impl<S: IndexStore> IndexWriter<S> {
 
     /// The entry whose name is `key` in any case (folding by `$UpCase` alone).
     /// When several stored names fold equal (ntfs-3g POSIX names), one of
-    /// them. N3 uses it to turn the name a user typed into the exact stored
+    /// them. The writer uses it to turn the name a user typed into the exact stored
     /// name, then removes by that.
     pub fn find_folded(&mut self, key: &[u8]) -> Result<Option<Entry>> {
         self.guard(|w| {

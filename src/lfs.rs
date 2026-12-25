@@ -3,12 +3,12 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `$LogFile` read side (Y5 N1): the log service's pages and records, and what the NTFS client
+//! `$LogFile` read side: the log service's pages and records, and what the NTFS client
 //! logged. Nothing here writes. Every number comes from the disk and is checked before use; a
 //! page or record that does not hold together makes the whole log "not readable" with a reason,
 //! never a panic and never a guess (a half-replayed volume is worse than a refused one).
 //!
-//! Layout (from the published NTFS documentation, then measured on logs Windows made, Y5 N1):
+//! Layout (from the published NTFS documentation, then measured on logs Windows made):
 //! two restart pages (`RSTR`) then record pages (`RCRD`) in a ring. An LSN is a sequence number
 //! in the high bits and, in the low bits, the byte offset of the record header divided by 8: so
 //! a record is found directly from its LSN. The newest record is the one with the highest
@@ -37,8 +37,9 @@ const PAGE_HEADER: usize = 0x40;
 /// The NTFS client's log record header, before the LCN list.
 const OP_HEADER: usize = 0x20;
 
-/// `record_type` of a normal record and of a client restart record.
+/// `record_type` of a normal log record.
 pub const RECORD_NORMAL: u32 = 1;
+/// `record_type` of a client restart record (the NTFS client's checkpoint).
 pub const RECORD_CLIENT_RESTART: u32 = 2;
 
 /// One log service record: the header and the client data that follows it.
@@ -65,16 +66,25 @@ pub struct LogRecord {
 /// What the NTFS client logged in one record, decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NtfsOp {
+    /// The operation that redoes the change.
     pub redo_op: u16,
+    /// The operation that takes it back.
     pub undo_op: u16,
+    /// The data of the redo operation.
     pub redo: Vec<u8>,
+    /// The data of the undo operation.
     pub undo: Vec<u8>,
     /// The index into the open attribute table of the attribute this changes.
     pub target_attribute: u16,
+    /// Where the attribute starts in its MFT record, or the entry in its index block.
     pub record_offset: u16,
+    /// The offset of the change inside that attribute or entry.
     pub attribute_offset: u16,
+    /// The 512-byte piece of the cluster where the target starts.
     pub cluster_index: u16,
+    /// The virtual cluster of the target inside its attribute.
     pub target_vcn: u64,
+    /// The clusters on disk that hold the target.
     pub lcns: Vec<u64>,
 }
 
@@ -126,11 +136,17 @@ impl LogRecord {
 pub struct Restart {
     /// `(major, minor)`: 1.1 or 2.0.
     pub version: (u16, u16),
+    /// Bytes per restart page.
     pub system_page: u32,
+    /// Bytes per record page.
     pub log_page: u32,
+    /// Bits of an LSN that hold its sequence number.
     pub seq_bits: u32,
+    /// The size of the log, in bytes.
     pub file_size: u64,
+    /// The log's current LSN.
     pub current_lsn: u64,
+    /// The restart area's flags.
     pub flags: u16,
     /// `(oldest_lsn, client_restart_lsn)` of the client in use.
     pub client: Option<(u64, u64)>,
@@ -140,7 +156,9 @@ pub struct Restart {
 /// first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Log {
+    /// The log's geometry and client, from the newer restart page.
     pub restart: Restart,
+    /// The records, oldest first.
     pub records: Vec<LogRecord>,
 }
 
@@ -150,11 +168,13 @@ pub type Unreadable = &'static str;
 /// A summary of a readable log: what a replay would have to do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
+    /// How many records the log holds.
     pub records: usize,
     /// Records per `redo_op` code.
     pub redo_ops: BTreeMap<u16, usize>,
     /// Records per `undo_op` code.
     pub undo_ops: BTreeMap<u16, usize>,
+    /// How many transactions the records belong to.
     pub transactions: usize,
 }
 
@@ -281,7 +301,7 @@ impl Restart {
 }
 
 /// Ring pages start after the two restart pages and the tail copies: 32 of them in a version
-/// 2.0 log (measured on logs Windows 11 left dirty, Y5 N1). A version 1.1 log is not replayed:
+/// 2.0 log (measured on logs Windows 11 left dirty). A version 1.1 log is not replayed:
 /// no dirty one has been measured.
 const TAIL_PAGES_2_0: usize = 32;
 /// Largest log read into memory for a replay (NTFS logs are 2 to 64 MiB).

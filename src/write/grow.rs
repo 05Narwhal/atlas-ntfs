@@ -3,7 +3,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Growing `$MFT` when the free records run low (design §5.2). A growth is
+//! Growing `$MFT` when the free records run low. A growth is
 //! its own small commit, done before the operation that needs the records
 //! starts: the new clusters' bits, the zeroed new records, record 0's
 //! extension records, then record 0 and its mirror copy.

@@ -43,9 +43,9 @@ const NONRES_HEADER: usize = 0x40;
 const NONRES_HEADER_COMPRESSED: usize = 0x48;
 /// Bytes of one attribute list entry before its name.
 const LIST_ENTRY: usize = 0x1A;
-/// A resident value keeps this many bytes of slack in its record (design §5.3).
+/// A resident value keeps this many bytes of slack in its record.
 pub const RESIDENT_SLACK: usize = 64;
-/// An attribute list up to this many bytes stays resident (design §5.3).
+/// An attribute list up to this many bytes stays resident.
 pub const LIST_RESIDENT_MAX: usize = 1024;
 /// Largest attribute id; the next id never wraps.
 const MAX_ID: u16 = 0xFFFE;
@@ -66,7 +66,7 @@ pub fn next_usn(n: u16) -> u16 {
 }
 
 /// The sequence number of a reused record after `n`: one more, wrapping past
-/// 0xFFFF to 1 (design §5.2).
+/// 0xFFFF to 1.
 pub fn next_sequence(n: u16) -> u16 {
     match n.wrapping_add(1) {
         0 => 1,
@@ -375,7 +375,7 @@ impl Rec {
     }
 
     /// Bytes a new resident value may have in this record, keeping
-    /// [`RESIDENT_SLACK`] bytes free (design §5.3). `name_units` is the new
+    /// [`RESIDENT_SLACK`] bytes free. `name_units` is the new
     /// attribute's name length.
     pub fn resident_room(&self, size: usize, name_units: usize) -> Result<usize> {
         let used = self.used_len(size)?;
@@ -758,7 +758,7 @@ pub struct Placement<'a> {
 #[derive(Debug, Clone)]
 pub struct Placed {
     /// The base record first, then the extension records. Commit the
-    /// extension records before the base (design §4.3 step 3).
+    /// extension records before the base.
     pub records: Vec<Rec>,
     /// The non-resident attribute list's clusters and bytes, if any.
     pub list: Option<ListData>,
@@ -800,7 +800,7 @@ pub fn flatten(mut base: Rec, exts: Vec<Rec>) -> Result<Rec> {
 }
 
 /// Fits the attributes of `base` into one record, or into a base record plus
-/// extension records with an `$ATTRIBUTE_LIST` (design §5.3).
+/// extension records with an `$ATTRIBUTE_LIST`.
 ///
 /// `$STANDARD_INFORMATION` and the list stay in the base. The largest
 /// non-resident attributes move first, then the largest resident ones. A

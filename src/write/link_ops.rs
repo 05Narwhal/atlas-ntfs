@@ -3,7 +3,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Hard links (design §6.2): `link` and `remove_name`.
+//! Hard links: `link` and `remove_name`.
 //!
 //! A name is a `$FILE_NAME` in the file's record and an entry in a folder;
 //! the record's link count is the number of `$FILE_NAME` attributes. What a
@@ -37,7 +37,7 @@ fn link_event(n: u64, rec: &Rec, name: &NameValue) -> Event {
     }
 }
 /// A record that gains a name is written before the folders' index blocks and
-/// roots (design §4.3: a file's record before its parent's entry).
+/// roots.
 const P_GAINS_NAME: u8 = 9;
 /// A record that loses a name is written after the entry is gone.
 const P_LOSES_NAME: u8 = 35;

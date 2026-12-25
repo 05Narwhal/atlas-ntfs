@@ -3,23 +3,22 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! MFT records: which are free, and how `$MFT` grows (design §5.2).
+//! MFT records: which are free, and how `$MFT` grows.
 //!
 //! * [`RecordMap`] is `$MFT:$BITMAP`. New files get records from 24 up;
 //!   records 16 to 23 are kept for `$MFT`'s own extension records. A reused
 //!   record keeps its slot and gets its **sequence number + 1** (wrapping past
 //!   0xFFFF to 1) **when it is handed out**: that is the one place the number
 //!   goes up, so a delete never touches it. Frees are withheld until
-//!   [`RecordMap::commit_frees`] (design §4.3 step 4), as for clusters.
+//!   [`RecordMap::commit_frees`], as for clusters.
 //! * [`grow`] adds records to `$MFT` (at least 64, more for a big one): more
 //!   clusters for its `$DATA` from the MFT zone first, in one run while one that
 //!   long is free, the bitmap covering them, and record 0 (with its
 //!   extension records in 16 to 23 when the run list no longer fits) laid out
 //!   again. It changes memory only: the caller writes what [`Growth`] lists in
-//!   the order of design §4.3.
+//!   commit order.
 //!
-//! Measured on Windows-made volumes (N1, see the design's "Changes during
-//! build"): the bitmap calls records 16 to 23 free, and free records are either
+//! Measured on Windows-made volumes: the bitmap calls records 16 to 23 free, and free records are either
 //! all zero (4 KiB clusters) or a valid but not-in-use record (64 KiB
 //! clusters), so "free" for a slot below 24 is judged by the bitmap **and** the
 //! record's own header. New records of a grown `$MFT` are written all zero.
@@ -249,7 +248,7 @@ impl RecordMap {
         self.taken.clear();
     }
 
-    /// The pieces to write (design §4.3 step 2 and 4), as `(byte offset in
+    /// The pieces to write, as `(byte offset in
     /// the bitmap, bytes)`.
     pub fn take_dirty(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.bits.take_dirty()
@@ -261,7 +260,7 @@ impl RecordMap {
     }
 }
 
-/// What a growth of `$MFT` changed; the caller writes it (design §4.3).
+/// What a growth of `$MFT` changed; the caller writes it.
 #[derive(Debug)]
 pub struct Growth {
     /// Record 0 and its extension records, laid out again. Write the
@@ -285,7 +284,7 @@ pub struct GrowParams<'a> {
     pub upcase: &'a Upcase,
     /// The extension records record 0 has now, `(number, sequence)`.
     pub reuse: Vec<(u64, u16)>,
-    /// Records to add, a multiple of [`GROW_RECORDS`] ([`growth_size`]); fewer
+    /// Records to add, a multiple of [`GROW_RECORDS`]; fewer
     /// are added when no free run is long enough for them.
     pub add: u64,
 }

@@ -23,7 +23,7 @@
 //! - Generic rights are mapped to file rights in the effective ACE.
 //!
 //! Owner and group are the parent's: there is no logged-on Windows user on
-//! the machine that writes (design §7.3).
+//! the machine that writes.
 
 use super::{
     Ace, Acl, AclSlot, Descriptor, Sid, ace_flags, control,

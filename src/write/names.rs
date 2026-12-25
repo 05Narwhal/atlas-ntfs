@@ -3,8 +3,8 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Win32 name rules for new names (design §6.6) and the `$FILE_NAME` value
-//! the writer builds. 8.3 names are N4's.
+//! Win32 name rules for new names and the `$FILE_NAME` value
+//! the writer builds. 8.3 names are in [`dos`](super::dos).
 
 use std::borrow::Cow;
 

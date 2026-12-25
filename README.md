@@ -4,7 +4,7 @@
 
 **An NTFS reader and writer.**
 
-`atlas-ntfs` mounts an NTFS volume from any `BlockSource` and implements `atlas_fs_core::fs::FileSystem`, so folders, names, file content, alternate data streams and allocation come through the same trait as every other `atlas-*` reader.
+`atlas-ntfs` mounts an NTFS volume from any `BlockSource` and implements `atlas_fs_core::fs::FileSystem`, so folders, names, file content, alternate data streams and allocation come through the same trait as every other `atlas-*` reader. `write::mount_writable` mounts it for writing, after checks that refuse a volume only Windows should touch.
 
 ## Features
 
@@ -14,6 +14,7 @@
 - **Alternate data streams** as extended attributes, named as on Windows (for example `Zone.Identifier`).
 - **Symbolic links and junctions** reported as stored targets and never followed; other reparse points leave the file as it is.
 - Hard links are several index entries naming one record, so they are one node.
+- **Writing**: files, folders, rename and move, remove, hard links, symbolic links and junctions, alternate data streams, attributes, dates and permissions; a checker that reads a volume back.
 - A **`$LogFile` Windows did not close is replayed in memory** (LFS 2.0, as Windows 10 and 11 log): redo, then undo of what was never finished. Nothing is written; `Ntfs::log_status` says what happened.
 
 ## Quick start

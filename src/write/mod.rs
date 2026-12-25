@@ -3,13 +3,12 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Writing NTFS (Disk Atlas Y3 lane N).
+//! Writing NTFS.
 //!
 //! [`mount_writable`] mounts a volume for writing after every refusal of
 //! [`volume`] (nothing is written by the mount). Operations run as
 //! transactions ([`engine`]): they stage records, index changes and
-//! allocations in memory, and one commit writes them in the order of design
-//! §4.3. `$LogFile` is never written: the mount requires it clean and we add
+//! allocations in memory, and one commit writes them in a fixed order. `$LogFile` is never written: the mount requires it clean and we add
 //! no records. The volume's dirty bit is set until `close`.
 
 pub mod alloc;

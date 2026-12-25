@@ -3,7 +3,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! 8.3 names (design §6.6, unit N4).
+//! 8.3 names.
 //!
 //! Windows writes a DOS name (`$FILE_NAME` namespace 2) beside the Win32 name
 //! of a file whose long name is not a valid 8.3 name, when the volume has
@@ -13,7 +13,7 @@
 //! with no DOS partner, one combined name (namespace 3), or a Win32 and a DOS
 //! pair.
 //!
-//! Measured on Windows 11 images (`make-links-base.ps1`, N4): with 8.3 on, a
+//! Measured on Windows 11 images (`make-links-base.ps1`): with 8.3 on, a
 //! name that is a valid 8.3 name in any case is one namespace-3 `$FILE_NAME`
 //! (`lower83.txt`), any other name is Win32 (1) + DOS (2) (`LONGFI~1.TXT`);
 //! characters Windows cannot put in a short name are dropped (`café-long-name`
@@ -35,7 +35,7 @@ pub const WIN32_AND_DOS: u8 = 3;
 /// Namespace byte: the DOS name beside a Win32 name.
 pub const DOS: u8 = 2;
 /// Namespace byte of a name that has no DOS partner: what Windows 11 writes
-/// with 8.3 off, and for every hard link (design §6.6 said Win32; measured).
+/// with 8.3 off, and for every hard link.
 pub const NO_DOS_NAMESPACE: u8 = 0;
 /// Namespace byte of the Win32 name of a pair.
 pub const WIN32: u8 = 1;
@@ -293,8 +293,7 @@ pub fn sample_folder(fs: &Ntfs, record: u64) -> Result<Sample> {
 
 /// True when the volume generates 8.3 names: a DOS name exists in the root
 /// or in the first [`SAMPLE_FOLDERS`] folders found. Windows' per-volume
-/// setting is not on the volume, so its effect is the evidence (design
-/// §6.6). A volume with no evidence reads as "off": the safe answer, since a
+/// setting is not on the volume, so its effect is the evidence. A volume with no evidence reads as "off": the safe answer, since a
 /// Win32-only name is valid whichever way Windows is set.
 pub fn volume_makes_dos_names(fs: &Ntfs) -> Result<bool> {
     let root = sample_folder(fs, ROOT_RECORD)?;
