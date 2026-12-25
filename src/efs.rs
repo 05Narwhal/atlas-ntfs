@@ -81,7 +81,7 @@ const HEADER: usize = 0x54;
 pub struct KeyEntry {
     /// The certificate's SHA-1 hash, as the certificate store names it.
     pub thumbprint: Vec<u8>,
-    /// The name the file records for the key's owner, such as `Julian(Julian@PC)`.
+    /// The name the file records for the key's owner, such as `alice(alice@PC)`.
     pub name: String,
     /// The file key wrapped with the certificate's RSA key, as stored: little-endian, the
     /// byte order of the Windows CSP that wrote it.
